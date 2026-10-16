@@ -226,21 +226,21 @@ object PkNativePrefs {
 }
 
 /**
- * **秒结算 + 自动接局**（2026-10-16 新增）。
+ * **秒结算 + 自动接局 + 发包改写**（2026-10-16 新增）。
  *
- * 目标：进 PK 后**不用手点、不用等开场动画**，自动认出这一局、等画板就绪、
- * 把整包答案一次性交上去，直接进结算。
+ * 目标：进 PK 后**不用手点、不用等开场动画**，直接进结算。
  *
  * ## 各参数含义
  *
  * | 键 | 默认 | 说明 |
  * |---|---|---|
- * | [ENABLED] | false | 秒结算总开关 |
+ * | [ENABLED] | false | 秒结算总开关（H5 侧注入链路） |
  * | [INTERVAL] | 0 | 题与题之间的间隔（毫秒）。0 = 连发 |
  * | [SKIP_READY] | true | 跳过 READY/GO 开场动画等待 |
  * | [AUTO_NEW_MATCH] | true | 自动识别新对局（match 响应出现新 pkIdStr 即视为新局） |
  * | [WAIT_PAD_MS] | 12000 | 等画板就绪的最长时间（超时也尝试提交） |
  * | [CAPTURE_OPPONENT] | true | 解析对手昵称 + 头像 |
+ * | [SUBMIT_PATCH] | true | ★ **发包**：在 okhttp 层直接解密→改写提交体→重加密 |
  */
 object PkInstantPrefs {
     const val ENABLED = "pk_instant_enabled"
@@ -250,12 +250,25 @@ object PkInstantPrefs {
     const val WAIT_PAD_MS = "pk_instant_wait_pad_ms"
     const val CAPTURE_OPPONENT = "pk_instant_capture_opponent"
 
+    /**
+     * ★★ 2026-10-16：**发包改写**开关。
+     *
+     * 打开后，`PUT /leo-game-pk/.../math/pk/submit`（以及练习的
+     * `PUT /leo-math/android/exams/v2/{id}`）的**密文请求体**会在 okhttp 层被
+     * 原地改写为「全对 + 真实手写笔迹」，见 [cn.nizou.sxd.util.PkSubmitPatcher]。
+     *
+     * 默认**开**：这是「提交画笔」唯一可靠的落点（H5 兜画板那条路已被逐行读官方 JS
+     * 与真机日志双重否证）。任何一步失败都会原样放行，不会发出服务端解不开的包。
+     */
+    const val SUBMIT_PATCH = "pk_instant_submit_patch"
+
     val enabled get() = modulePrefs.getBoolean(ENABLED, false)
     val interval get() = modulePrefs.getString(INTERVAL, "0")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
     val skipReady get() = modulePrefs.getBoolean(SKIP_READY, true)
     val autoNewMatch get() = modulePrefs.getBoolean(AUTO_NEW_MATCH, true)
     val waitPadMs get() = modulePrefs.getString(WAIT_PAD_MS, "12000")?.toLongOrNull()?.coerceAtLeast(0L) ?: 12000L
     val captureOpponent get() = modulePrefs.getBoolean(CAPTURE_OPPONENT, true)
+    val submitPatch get() = modulePrefs.getBoolean(SUBMIT_PATCH, true)
 }
 
 /**

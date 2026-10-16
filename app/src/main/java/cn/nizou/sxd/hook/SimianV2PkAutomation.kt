@@ -455,6 +455,7 @@ internal object SimianV2PkAutomation {
             if (isPad(pad)) { status.via = where; return pad; }
         }
         return null;
+    };
     const PAD_CACHE = window.__aa_padCache = window.__aa_padCache || {};
     /**
      * 候选模块 URL —— **按“像不像画板模块”排序，不再无脑全量**。
@@ -558,7 +559,6 @@ internal object SimianV2PkAutomation {
             }
         }
         return null;
-    };
     };
     // ---------- 路线 B（兜底）：遍历 Vue 组件树 / 全局 ----------
     let hitSeen = null;

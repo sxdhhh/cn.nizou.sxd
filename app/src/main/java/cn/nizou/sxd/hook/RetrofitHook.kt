@@ -5,9 +5,11 @@ import cn.nizou.sxd.api.ScorePump
 import cn.nizou.sxd.entities.AutoAnswerMode
 import cn.nizou.sxd.util.PK
 import cn.nizou.sxd.util.Packet
+import cn.nizou.sxd.util.PkInstantPrefs
 import cn.nizou.sxd.util.PkNativePrefs
 import cn.nizou.sxd.util.PacketTool
 import cn.nizou.sxd.util.PkBundlePatcher
+import cn.nizou.sxd.util.PkSubmitPatcher
 import cn.nizou.sxd.util.ProvinceRegionPrefs
 import cn.nizou.sxd.util.Practice
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
@@ -193,6 +195,27 @@ class RetrofitHook(
                 ?.let { req = it }
         }
 
+        // 2.5) ★★ 2026-10-16 【发包】PK / 练习提交体原地改写
+        //
+        // 「提交画笔」连续两版失效的根因是方向错了：一直想在 H5 里找画板（实例在闭包、
+        // 懒创建、练习页连 System.import 都没有）。pk-node 走的是另一条已被真机验证的路 ——
+        // **不碰页面，直接改提交体**：密文 = XOR_keystream(gzip(json))，等长、无 AES。
+        //
+        // 所以这里在 okhttp 层原地解密 → 改成「全对 + 真实手写笔迹」→ 重加密。
+        // 官方 JS 原文（exercise-legacy.C5DFMay0.js）：
+        //   static postPkExerciseResult(t){ return n(t).then(t =>
+        //     a.put("/leo-game-pk/{client}/math/pk/submit", t,
+        //           {headers:{"content-type":"application/octet-stream"}})) }
+        // 其中 n(t) 就是上面那个编码器；练习端点（/leo-math/android/exams/v2/）同源同编码。
+        //
+        // 任何一步失败都原样放行（PkSubmitPatcher 内部全程 runCatching），
+        // 绝不发出服务端解不开的包。
+        runCatching {
+            if (PkInstantPrefs.submitPatch && method in arrayOf("PUT", "POST") && PkSubmitPatcher.isSubmitPath(fullPath)) {
+                req = patchSubmitBody(req, fullPath, classLoader)
+            }
+        }.onFailure { logI("submit patch failed: ${it.message}") }
+
         // 3) proceed
         var response = XposedHelpers.callMethod(chain, "proceed", req)
 
@@ -337,6 +360,118 @@ class RetrofitHook(
         const val PAPER_LIST_PATH = "/leo-exam/android/paper/list"
         const val PAPER_SELECTOR_PATH = "/leo-exam/android/paper/selectors"
     }
+
+    /**
+     * **发包**：把 PK / 练习提交体（密文）原地改成「全对 + 真实手写笔迹」。
+     *
+     * ## 为什么在 okhttp 层做（而不是在 H5 里）
+     *
+     * 页面自己的提交链是 `vt()` → `postPkExerciseResult(payload)`：
+     *
+     * ```js
+     * o.status     = answer;                 // 1 = 对
+     * o.userAnswer = recognizeResult;
+     * o.script     = JSON.stringify(pathPoints);
+     * o.curTrueAnswer = d.value;
+     * ```
+     *
+     * 其中 `pathPoints` 来自**画板**。而画板这条路已被逐行读官方 JS + 真机日志双重否证：
+     *  - `useRecognizeBoard` 的 `pad` 是模块级 ref，**实例在闭包里**，组件不暴露；
+     *  - 画板**懒创建**，`initWritingPad(canvas)` 之后才有值；
+     *  - 练习页是 Vue 2.7 传统打包，**没有 `System.import`**；
+     *  - 2.0.8 那版注入脚本本身还有语法错（`padFrom` 缺闭合 `}`）→ 整段一句不执行。
+     *
+     * 于是改用 pk-node 的验证过的做法：**读到密文 → 自己填全对 + 自造真实笔迹**。
+     * 页面完全无感（它照常发它自己的包，只是包里每题都成了对题）。
+     *
+     * ## 链路
+     *
+     * ```
+     * Request.body → okio.Buffer(反射) → ByteArray（密文）
+     *   → PkSubmitPatcher.decrypt → 明文 JSON
+     *   → PkSubmitPatcher.rewrite → 全对 + script/curTrueAnswer
+     *   → PkSubmitPatcher.encrypt → 新密文
+     *   → 换掉 Request.body（保留原 content-type: octet-stream）
+     * ```
+     *
+     * ## 失败语义
+     *
+     * 返回**原 request**（调用方拿到后照常 proceed），绝不让宿主请求因我们而失败。
+     */
+    private fun patchSubmitBody(request: Any, fullPath: String, classLoader: ClassLoader): Any {
+        val body = XposedHelpers.callMethod(request, "body") ?: return request
+        val bytes = readRequestBodyBytes(body, classLoader) ?: return request
+        if (!PkSubmitPatcher.looksEncrypted(bytes)) {
+            logI("submit patch: 请求体不是已知编码（${bytes.size}B），放行 —— $fullPath")
+            return request
+        }
+        val (plain, off) = PkSubmitPatcher.decrypt(bytes) ?: run {
+            logI("submit patch: 解密失败（${bytes.size}B），放行")
+            return request
+        }
+        if (off != 0) {
+            // 前缀非 0 = 密文前面还有我们没建模的字节，重建必然对不上 → 放行。
+            logI("submit patch: 密文前缀 offset=$off ≠ 0，放弃改写（避免发出服务端解不开的包）")
+            return request
+        }
+        val parsed = runCatching { String(plain, Charsets.UTF_8) }.getOrNull() ?: return request
+        val isPk = PkSubmitPatcher.isPkSubmitPath(fullPath)
+        val rewritten = if (isPk) PkSubmitPatcher.rewrite(parsed, instant = PkInstantPrefs.enabled)
+        else PkSubmitPatcher.rewritePractice(parsed)
+        if (rewritten == null) {
+            logI("submit patch: 提交体不符合预期结构（未找到 questions/答案源），放行 —— $fullPath")
+            return request
+        }
+        val (newJson, result) = rewritten
+        val cipher = PkSubmitPatcher.encrypt(newJson.toByteArray(Charsets.UTF_8)) ?: run {
+            logI("submit patch: 重加密失败，放行")
+            return request
+        }
+        logI(
+            "submit patch ✓ $fullPath 每题全对 ${result.questionCnt} 题 / 笔迹 ${result.strokePoints} 点 / " +
+                "明文 ${plain.size}B → ${newJson.toByteArray(Charsets.UTF_8).size}B / 密文 ${bytes.size}B → ${cipher.size}B"
+        )
+        return replaceRequestBody(request, cipher, classLoader) ?: request
+    }
+
+    /** 反射读 RequestBody 字节（RequestBody.writeTo(okio.Buffer) → readByteString）。 */
+    private fun readRequestBodyBytes(body: Any, classLoader: ClassLoader): ByteArray? = runCatching {
+        val bufferClass = Class.forName("okio.Buffer", false, classLoader)
+        val buffer = bufferClass.getDeclaredConstructor().newInstance()
+        XposedHelpers.callMethod(body, "writeTo", buffer)
+        val byteString = XposedHelpers.callMethod(buffer, "readByteString")
+        XposedHelpers.callMethod(byteString, "toByteArray") as ByteArray
+    }.getOrNull()
+
+    /**
+     * 用新密文替换 Request.body（保留原 method 与 content-type）。
+     *
+     * 实现与 [PacketTool.wrapBody] 同款：把字节包成实现 `okhttp3.RequestBody` 的 Proxy，
+     * `writeTo` 时重放字节、`contentLength` 返回长度、`contentType` 透传原值。
+     */
+    private fun replaceRequestBody(request: Any, bytes: ByteArray, classLoader: ClassLoader): Any? = runCatching {
+        val bodyInterface = Class.forName("okhttp3.RequestBody", false, classLoader)
+        val original = XposedHelpers.callMethod(request, "body")
+        val proxy = Proxy.newProxyInstance(
+            classLoader, arrayOf(bodyInterface)
+        ) { _, m, args ->
+            when (m.name) {
+                "contentType" -> if (original != null) XposedHelpers.callMethod(original, "contentType") else null
+                "contentLength" -> bytes.size.toLong()
+                "writeTo" -> {
+                    XposedHelpers.callMethod(args!![0], "write", bytes)
+                    null
+                }
+                "isOneShot", "isDuplex" -> false
+                "toString" -> "PkSubmitPatchedBody(${bytes.size}B)"
+                else -> null
+            }
+        }
+        val method = XposedHelpers.callMethod(request, "method").toString()
+        val builder = XposedHelpers.callMethod(request, "newBuilder")!!
+        XposedHelpers.callMethod(builder, "method", method, proxy)
+        XposedHelpers.callMethod(builder, "build")
+    }.getOrNull()
 
     /** PK 相关前端 JS bundle（leo-web-oral-pk / leo-web-math-exercise / animation-oral 下的 .js）。 */
     private fun shouldPatchPkBundle(path: String): Boolean {

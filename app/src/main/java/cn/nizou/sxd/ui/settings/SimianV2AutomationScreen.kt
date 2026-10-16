@@ -42,6 +42,7 @@ fun SimianV2AutomationScreen(onBack: () -> Unit) {
     var instantAutoNewMatch by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.AUTO_NEW_MATCH, true)) }
     var instantWaitPad by remember { mutableStateOf(SettingsPrefs.readString(PkInstantPrefs.WAIT_PAD_MS, "12000")) }
     var instantCaptureOpp by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.CAPTURE_OPPONENT, true)) }
+    var submitPatch by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.SUBMIT_PATCH, true)) }
     // 练习页自动化（2026-10-16 新增）
     var practiceAutoStroke by remember { mutableStateOf(SettingsPrefs.readBoolean(PracticeAutoPrefs.AUTO_STROKE, false)) }
     var practiceAlwaysTrue by remember { mutableStateOf(SettingsPrefs.readBoolean(PracticeAutoPrefs.ALWAYS_TRUE, false)) }
@@ -148,6 +149,18 @@ fun SimianV2AutomationScreen(onBack: () -> Unit) {
                     enabled = instantEnabled,
                     keyboardType = KeyboardType.Number, filter = { v -> v.filter(Char::isDigit) },
                     onValueChange = { instantWaitPad = it; SettingsPrefs.writeString(PkInstantPrefs.WAIT_PAD_MS, it) },
+                )
+            }
+        }
+        item {
+            SegmentedColumn(title = "发包（提交体改写）") {
+                SwitchWidget(
+                    title = "提交体直接发包",
+                    description = "在 okhttp 层原地解密 PK / 练习的提交密文，改成「全对 + 真实手写笔迹」" +
+                        "再重新加密。不依赖网页画板，页面无感，是「提交画笔」唯一可靠落点。" +
+                        "任何一步失败都原样放行，不会发出服务端解不开的包。",
+                    checked = submitPatch,
+                    onCheckedChange = { submitPatch = it; SettingsPrefs.writeBoolean(PkInstantPrefs.SUBMIT_PATCH, it) },
                 )
             }
         }

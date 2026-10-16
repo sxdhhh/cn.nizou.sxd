@@ -78,20 +78,24 @@ class WebViewHook(
      *
      * `eruda.js` 只是把 `window.eruda` 挂上去；**不调 `init()` 不会浮面板**。
      *
-     * ## ★★ 2026-10-01 修复：为什么用户「看不到效果」
+     * ## ★★ 2026-10-16：改为「所有网页都生效」
      *
-     * 旧实现走 `loadUrl("javascript:(function(){ <474KB 的 eruda.js> })();")`。
-     * `eruda.js` 有 **474KB**，而 `javascript:` URI 走的是 URL 解析路径 ——
-     * WebView 对超长 `javascript:` URL 会拒绝/截断（历史上还有换行、`#`、`%` 等
-     * 需转义字符会直接破坏 URI 语义）。结果就是「日志说 injected，页面毫无反应」。
+     * 旧实现只在 `injectJs2PkPage()`（PK 答题页）里调 [injectEruda]，于是
+     * **只有 PK 答题页有控制台** —— 练习页、结算页、荣誉榜、活动页一律没有。
+     * 用户诉求是「控制台应该是所有网页都生效」。
      *
-     * 现在改用 **`WebView.evaluateJavascript`**：不经 URL 解析、没有长度与转义限制，
-     * 是大脚本注入的唯一可靠通道（`quick.js` 等小脚本仍保留原路径）。
+     * 现在改成挂在本模块**所有 H5 页面**的共同入口 [startHook] 的 `loadUrl` 拦截里：
+     * 任何非 `javascript:` / 非 `data:` 的页面加载，只要开关开着就注入一次。
      *
-     * 同时打印**分步结果**（脚本是否挂上 `window.eruda`、`init()` 是否成功），
-     * 便于真机直接判断卡在哪一步。
+     * ## 幂等与去重
+     *
+     * 页内用 `window.__aa_eruda_loaded` 拦一道（页面自己路由切换时不重复注入
+     * 474KB 的脚本）；模块侧用 [erudaInjectedOnce] 记录**已注入过的 WebView 代际**，
+     * 只在真正换页（新 document）时才重新注入。
+     *
+     * 注入失败全部静默（日志留痕），绝不影响页面本身。
      */
-    private fun injectEruda(loadUrl: Method, webView: View) {
+    private fun injectEruda(webView: View) {
         webView.post {
             // ★ 用**反射**调 evaluateJavascript，不要 `as android.webkit.WebView`：
             // 宿主用的是腾讯 X5（`com.tencent.smtt.sdk.WebView`，见 APK 里的 app_tbs_64），
@@ -110,6 +114,56 @@ class WebViewHook(
             initErudaWithRetry(eval, webView, 1)
         }
     }
+
+    /**
+     * **所有页面**的 eruda 注入入口（2026-10-16）。
+     *
+     * ## 去重策略（两层，缺一不可）
+     *
+     *  1. **页内层**：先探活 `window.eruda._isInit`。为 true → 这一页已经有面板
+     *     （页面内部路由切换、或重复 loadUrl），只补一次玻璃皮肤就返回，
+     *     **不再注入 474KB 脚本**（重复注入会把页面卡住）。
+     *  2. **模块层**：[erudaLastUrl] 记住「上一次已经注入过的 URL」，同一 URL 连续
+     *     触发（WebView 会为同一次导航回调多次 `loadUrl`）直接跳过。
+     *
+     * 注入失败一律静默（只在日志留痕），绝不影响页面本身。
+     */
+    private fun injectErudaAllPages(webView: View) {
+        val eval = findEvaluateJavascript(webView) ?: run {
+            logI("eruda: evaluateJavascript 不可用（${webView.javaClass.name}）")
+            return
+        }
+        val url: String? = runCatching {
+            webView.javaClass.getMethod("getUrl").invoke(webView) as? String
+        }.getOrNull()
+        runCatching {
+            eval.invoke(
+                webView,
+                "String(!!(window.eruda && window.eruda._isInit))",
+                makeValueCallback(eval) { r ->
+                    val init = (r ?: "").replace("\"", "").trim()
+                    when {
+                        init == "true" -> {
+                            // 已有面板：只确保玻璃皮肤在场（幂等，代价极低）
+                            runCatching { eval.invoke(webView, ERUDA_GLASS_JS, makeValueCallback(eval) { }) }
+                        }
+                        url != null && url == erudaLastUrl -> {
+                            // 同一次导航的重复回调：首次注入还在进行中，不再重复
+                        }
+                        else -> {
+                            erudaLastUrl = url
+                            logI("eruda: 全站注入触发（probe=$init url=${url?.take(90) ?: "?"}）")
+                            injectEruda(webView)
+                        }
+                    }
+                }
+            )
+        }.onFailure { logI("eruda: 全站注入失败 ${it.message}") }
+    }
+
+    /** 上一次已触发过 eruda 注入的页面 URL（同一次导航会被回调多次）。 */
+    @Volatile
+    private var erudaLastUrl: String? = null
 
     /**
      * 注入后调用 `eruda.init()`，**带重试**。
@@ -165,12 +219,23 @@ class WebViewHook(
                     val plain = (result ?: "").replace("\"", "").trim()
                     logI("eruda init result: $plain (attempt=$attempt)")
                     when {
-                        plain == "ok" -> runCatching {
-                            eval.invoke(
-                                webView,
-                                "try{console.log('[老挂戏老叟] Eruda 已注入');}catch(e){}",
-                                makeValueCallback(eval) { }
-                            )
+                        plain == "ok" -> {
+                            // ★★ 2026-10-16：init 成功后立刻套「液态玻璃」外观。
+                            //
+                            // eruda 3.4.1 的全部皮肤都由 CSS 变量驱动（已逐行读 eruda.js 确认）：
+                            //   --background / --darker-background / --foreground / --primary
+                            //   / --highlight / --border / --link-color
+                            // 并且它用 `e.id === 'eruda'` 判容器（源码 `Ie()`），
+                            // 所以只要给 `#eruda` 重写这几条变量并加 backdrop-filter，
+                            // 整个面板就变成半透明玻璃 —— 与 wekit 观感一致。
+                            runCatching { eval.invoke(webView, ERUDA_GLASS_JS, makeValueCallback(eval) { }) }
+                            runCatching {
+                                eval.invoke(
+                                    webView,
+                                    "try{console.log('[老挂戏老叟] Eruda 已注入（玻璃皮肤）');}catch(e){}",
+                                    makeValueCallback(eval) { }
+                                )
+                            }
                         }
                         attempt < ERUDA_MAX_ATTEMPTS -> initErudaWithRetry(eval, webView, attempt + 1)
                         else -> logI("eruda init 放弃：$plain")
@@ -179,6 +244,53 @@ class WebViewHook(
             }.onFailure { logI("injectEruda init failed: ${it.message}") }
         }, if (attempt <= 1) ERUDA_FIRST_DELAY_MS else ERUDA_RETRY_DELAY_MS)
     }
+
+    /**
+     * 给 eruda 套「液态玻璃」皮肤（半透明 + 背景模糊）。
+     *
+     * ## 为什么能这么改（已逐行读 eruda 3.4.1 产物确认）
+     *
+     * ```js
+     * function Ie(e){for(;e;){if("eruda"===e.id)return!0;e=e.parentNode}return!1}
+     * // 样式： ._dev-tools{background:var(--background); ...}
+     * //        #_console ._control{background:var(--darker-background);color:var(--primary)}
+     * ```
+     *
+     * ⇒ 面板配色**全部**走 CSS 变量，且容器 id 是 `eruda`。
+     * 因此覆盖 `#eruda { --background: rgba(...) }` 即可整体半透明，
+     * 再在 `._dev-tools` 上加 `backdrop-filter` 就得到毛玻璃（与 wekit 同款观感）。
+     *
+     * ## 为什么用 `useShadowDom:false`
+     *
+     * [initErudaWithRetry] 里 init 时传的就是 `useShadowDom:false` —— 面板挂在**普通 DOM**，
+     * 所以这条 `<style>` 能直接命中（若开 shadow DOM，外部样式表进不去）。
+     *
+     * ## 幂等
+     *
+     * 用 `__aa_eruda_glass` 标记，重复注入只保留一份样式。
+     */
+    private val ERUDA_GLASS_JS: String =
+        "(function(){try{" +
+            "if(window.__aa_eruda_glass)return 'glass-already';" +
+            "window.__aa_eruda_glass=true;" +
+            "var st=document.createElement('style');" +
+            "st.id='__aa_eruda_glass_style';" +
+            "st.textContent=[ " +
+            "'#eruda{--background:rgba(18,18,22,.55);--darker-background:rgba(10,10,14,.62);" +
+            "--foreground:rgba(255,255,255,.92);--primary:rgba(255,255,255,.92);" +
+            "--highlight:rgba(255,255,255,.20);--border:rgba(255,255,255,.14);" +
+            "--link-color:rgba(130,185,255,1);--select-foreground:rgba(255,255,255,1);}'," +
+            "'#eruda ._dev-tools,#eruda .eruda-dev-tools{background:rgba(18,18,22,.55)!important;" +
+            "-webkit-backdrop-filter:blur(18px) saturate(165%);backdrop-filter:blur(18px) saturate(165%)!important;}'," +
+            "'#eruda ._dev-tools{border-top:1px solid rgba(255,255,255,.14)!important;}'," +
+            "'#eruda ._section h2,#eruda ._control{background:rgba(255,255,255,.06)!important;" +
+            "-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);}'," +
+            "'#eruda ._tab{color:rgba(255,255,255,.78)!important;}'," +
+            "'#eruda ._tab._active{color:#fff!important;}'" +
+            "].join('');" +
+            "(document.head||document.documentElement).appendChild(st);" +
+            "return 'glass-ok';" +
+            "}catch(e){return 'glass-err:'+(e&&e.message)}})()"
 
     private companion object {
         /** eruda.js 有 474KB，首次等待给足。 */
@@ -367,8 +479,22 @@ class WebViewHook(
             }
             when {
                 str.startsWith("javascript:") -> Unit
-                // PK 答题页：3.94-3.13x 的 exercise.html / 3.140+ 的 pk.html / animation-oral.html。
-                // 统一走 PageUrl（去 query/hash/_<版本号>），避免版本号夹在中间导致字面量永不命中。
+
+                // ★★ 2026-10-16：H5 调试控制台 —— **所有页面**都注入（用户诉求）。
+                //
+                // 旧实现只在 PK 答题页注入 → 练习页/结算页/活动页都没有控制台。
+                // 现在放在 loadUrl 的第一分支：任何真实页面加载（非 javascript:/data:）
+                // 都先尝试注入一次；页面自己用 window.__aa_eruda_loaded 去重，
+                // 模块侧只在开关打开时动手，失败静默。
+                !str.startsWith("data:") -> {
+                    if (PK.h5DebugConsole) {
+                        logI("eruda: 页面加载 → 尝试注入（${str.take(90)}）")
+                        webViewField?.get(chain.thisObject)
+                            ?.let { injectErudaAllPages(it as View) }
+                    }
+                }
+            }
+            when {
                 PageUrl.isPkExercise(str) -> {
                     logI("PK exercise page loaded: " + PageUrl.normalizePage(str))
                     hookConsoleLog()
@@ -515,10 +641,11 @@ class WebViewHook(
                 // `h5_debug_console` 这个键（开关从未被写入，读到的就是默认 false）。
                 // 所以这里**无论开没开都打一行日志**，真机可直接确认「是开关没开」还是「注入了但失败」。
                 val erudaOn = PK.h5DebugConsole
-                logI("SimianV2 eruda: switch=$erudaOn (prefs key=${moduleStringRes.KEY_H5_DEBUG_CONSOLE})")
+                logI("SimianV2 eruda: switch=$erudaOn (prefs key=${moduleStringRes.KEY_H5_DEBUG_CONSOLE}; " +
+                    "PK 答题页这里只补探活，实际注入由 loadUrl 的全站入口负责)")
                 if (erudaOn) {
-                    injectEruda(loadUrl, webView)
-                    // ★ 探活：真机「看不到面板」时用它区分「没注入」与「被 SPA 切页卸载」。
+                    // ★★ 2026-10-16：注入已上移到 loadUrl（所有页面都生效），
+                    // 这里只留一次探活，便于真机核对「这页到底有没有面板」。
                     probeEruda(webView)
                 }
                 val mode = PK.mode
