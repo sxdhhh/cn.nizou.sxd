@@ -3,6 +3,7 @@ package cn.nizou.sxd.hook
 import android.webkit.WebView
 import cn.nizou.sxd.util.PageUrl
 import cn.nizou.sxd.util.PkInstantPrefs
+import cn.nizou.sxd.util.PracticeAutoPrefs
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
 import cn.nizou.sxd.util.logI
 import io.github.libxposed.api.XposedInterface
@@ -58,7 +59,18 @@ class SimianV2WebAutomationHook(self: XposedInterface, classLoader: ClassLoader)
         val normalized = PageUrl.normalizePage(url)
 
         when {
-            // PK 答题页：3.94-3.13x 的 exercise.html / 3.140+ 的 pk.html / animation-oral.html
+            // ★★ 2026-10-16：练习页必须**先判**，否则会被 isPkExercise 抢走（真机日志已复现）。
+            //    练习页 = leo-web-math-exercise/animation-oral.html（Vue 2.7，无 System.import），
+            //    与 PK 页（Vue 3 + webpack）是两套技术栈 —— 走 PK 逻辑必然 failed。
+            PageUrl.isPractice(url) -> {
+                logI("SimianV2 route: 练习页 -> $normalized")
+                if (PracticeAutoPrefs.autoStroke || PracticeAutoPrefs.alwaysTrue) {
+                    SimianV2PkAutomation.schedulePracticeStroke(webView, PracticeAutoPrefs.interval)
+                } else {
+                    logI("SimianV2 route: 练习页自动化关闭（autoStroke=${PracticeAutoPrefs.autoStroke} alwaysTrue=${PracticeAutoPrefs.alwaysTrue}）")
+                }
+            }
+            // PK 答题页：3.94-3.13x 的 exercise.html / 3.140+ 的 pk.html
             PageUrl.isPkExercise(url) -> {
                 logI("SimianV2 route: PK exercise page -> $normalized")
                 // ★★ 2026-10-16 秒结算：开关打开时，**不再依赖「自动提交笔画」开关**，

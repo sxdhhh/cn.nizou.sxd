@@ -47,14 +47,46 @@ object PageUrl {
     /** 是否为 PK 答题页（3.94-3.13x 的 `exercise.html`，3.140+ 的 `pk.html`/`animation-oral.html`）。 */
     fun isPkExercise(url: String): Boolean {
         val s = haystack(url)
-        if (s.contains("animation-oral")) return true
+        // ★★ 2026-10-16：`animation-oral` 是**练习页**，已移到 [isPractice]。
+        //    之前放在这里 → 练习页被当成 PK 答题页 → 走 PK 的 H5 画板链 → 必然 failed
+        //    （真机日志：`System.import unavailable and vue-tree miss`）。
+        if (isPractice(url)) return false
         if (s.contains("english-words")) return false // 英语词卡是另一条链路
         // ★ 真机踩坑：`pk.html` 是 PK 的**外壳页**（含主页/匹配/答题等所有 SPA 状态）。
         // 单看文件名会把 pk.html 误判成答题页，在主页就 scheduleStroke（真机日志已复现）。
         // 只有 hash 路由里出现 exercise 才算答题态。
         if (s.contains("/pk.html")) return hashRoute(url).contains("exercise")
-        return s.contains("exercise") &&
-            (s.contains("oral-pk") || s.contains("math-exercise"))
+        return s.contains("exercise") && s.contains("oral-pk")
+    }
+
+    /**
+     * ★★ 2026-10-16：是**练习页**（`leo-web-math-exercise/animation-oral.html`），不是 PK。
+     *
+     * ## 为什么必须区分（真机日志实证）
+     *
+     * ```
+     * route: PK exercise page -> .../leo-web-math-exercise/animation-oral.html   ← 误判！
+     * stroke session scheduled: 1 ... (source=rewrite)
+     * 笔画提交 result: {"status":"failed","error":"System.import unavailable and vue-tree miss"}
+     * ```
+     *
+     * 练习页与 PK 页是**两套完全不同的技术栈**：
+     *
+     * | | PK 答题页 | 练习页 |
+     * |---|---|---|
+     * | 框架 | Vue 3 | **Vue 2.7** |
+     * | 打包 | webpack + `System.import` | 传统 bundle（**无 System.import**） |
+     * | 画板模块 | `useRecognizeBoard-legacy.<hash>.js`（可 import） | `animation-oral_<hash>.js` 内联 |
+     * | store 获取 | `System.import(...).b()` | 闭包内，无导出 |
+     *
+     * 所以进了练习页还按 PK 逻辑跑 → 候选目录 `leo-web-oral-pk/assets/` 永远匹配不上
+     * → `System.import` 不存在 → 必然 failed，且每次失败都重试（会拖垮页面）。
+     *
+     * [isPkExercise] 里 `animation-oral` 的判定必须**移到**本函数，否则练习页永远走错分支。
+     */
+    fun isPractice(url: String): Boolean {
+        val s = haystack(url)
+        return s.contains("leo-web-math-exercise") || s.contains("animation-oral")
     }
 
     /** 是否为英语词卡页。 */

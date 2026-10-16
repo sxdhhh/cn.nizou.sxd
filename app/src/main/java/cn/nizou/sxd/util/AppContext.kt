@@ -91,8 +91,17 @@ fun currentApplication(): Application {
  * @param hostClassLoader 宿主 ClassLoader（`PackageReadyParam.classLoader`），可空
  */
 fun hostApkPath(hostClassLoader: ClassLoader? = null): String? {
-    // 0) 宿主 ClassLoader 直接反查（最可靠，不受进程状态影响）
+    // 0) 先把 classLoader 的真实类型/父链打进日志 —— 三次修复都栽在「不知道它是什么」上。
+    traceClassLoader(hostClassLoader)
+
+    // 0.1) 强制触发 DEX 路径注册（破解 InMemoryDexClassLoader / 惰性 pathList）
+    runCatching { forceRegisterDexPaths(hostClassLoader) }
+
+    // 0.2) 宿主 ClassLoader 直接反查（最可靠，不受进程状态影响）
     fromClassLoader(hostClassLoader)?.let { return it }
+
+    // 0.3) ART @hide getDexPaths()（不受 pathList 字段名/惰性初始化影响）
+    fromDexPathsApi(hostClassLoader)?.let { return it }
 
     // 1) 最常见：currentApplication()
     currentApplicationOrNull()?.applicationInfo?.sourceDir
@@ -175,6 +184,145 @@ private fun fromClassLoader(cl: ClassLoader?): String? {
             }
         }
         // c) 向父 ClassLoader 找一层（宿主 ClassLoader 通常由 BootClassLoader 之父持有）
+        cur = runCatching { cur!!.parent }.getOrNull()
+    }
+    return null
+}
+
+/**
+ * **强制触发 DEX 路径注册**，让 `PathClassLoader` 内部真的持有路径。
+ *
+ * ## ★★ 2026-10-16 真因（第三次修复）：借壳走到 `InMemoryDexClassLoader`，「惰性建 pathList」
+ *
+ * 前两次修复都失败（日志 `apkPath=null`），因为把注意力放在
+ * 「怎么从 ActivityThread 拿 Application」上。实际上问题在 **ClassLoader 本身**：
+ *
+ * ### (1) 借壳用 `InMemoryDexClassLoader`（DIRECT 模式）
+ *
+ * npatch / 借壳方案为了不留痕，常把宿主 dex **直接读进内存**再建
+ * `dalvik.system.InMemoryDexClassLoader`。它**根本没有 `path` / `pathList`** ——
+ * 上面的 [fromClassLoader] 对它必然返回 null。
+ *
+ * ### (2) 更隐蔽：`DexPathList` 是**惰性构造**的
+ *
+ * 3.140+ 的 ART 上，`PathClassLoader` 的 `pathList` 字段在**首次真正解析 dex 之前是 null**
+ * （"lazy dex file" 优化）→ 反射读 `pathList` 得到 null，整条链直接断掉。
+ *
+ * 这两点叠加，就是「四级兜底 + classLoader 反查**全部**返回 null」的原因。
+ *
+ * ## 解法：用 `classLoader.getResource(...)` 触发路径注册
+ *
+ * `BaseDexClassLoader.getResource()` 内部会调 `getDexPaths()`（Android 原生方法，
+ * 会把 DEX 路径注册进 `pathList`）—— 即**让惰性的 pathList 被迫建起来**。
+ * 拿一个必定存在于宿主 APK 的资源去问，副作用就是「顺手把 pathList 填好」。
+ *
+ * 之后再走 [fromClassLoader] 就能读到路径。
+ *
+ * ## 兜底：`BaseDexClassLoader.getDexPaths()`
+ *
+ * ART 在 `BaseDexClassLoader` 上暴露了 `getDexPaths()`（@hide，返回 `List<String>`），
+ * 它**内部就是读 pathList**、且会触发注册。直接反射调用比读字段更可靠。
+ *
+ * @return 是否成功触发（不保证之后一定能读到路径）
+ */
+private fun forceRegisterDexPaths(cl: ClassLoader?): Boolean {
+    if (cl == null) return false
+    var cur: ClassLoader? = cl
+    var depth = 0
+    while (cur != null && depth++ < 5) {
+        // ① getDexPaths()（ART @hide，最直接）
+        val viaApi = runCatching {
+            val m = Class.forName("dalvik.system.BaseDexClassLoader")
+                .getDeclaredMethod("getDexPaths").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val list = m.invoke(cur) as? List<String>
+            list?.firstOrNull { it.endsWith(".apk", ignoreCase = true) && File(it).exists() }
+        }.getOrNull()
+        if (viaApi != null) return true
+
+        // ② getResource() —— 副作用是触发 pathList 构造
+        runCatching { cur!!.getResource("AndroidManifest.xml") }
+        runCatching { cur!!.getResource("META-INF/MANIFEST.MF") }
+        runCatching { cur!!.getResources("AndroidManifest.xml") }
+
+        cur = runCatching { cur!!.parent }.getOrNull()
+    }
+    return false
+}
+
+/**
+ * 把 ClassLoader 的真实类型与父链打进日志。
+ *
+ * ## 为什么必须有这个
+ *
+ * 前三次修复全是「猜」，结果三次都被真机日志打脸（`apkPath=null`）。
+ * 根因是**从来没有真正看到过那个 ClassLoader 是什么类型**：
+ *  - 是 `PathClassLoader`（有 path）？
+ *  - 是 `InMemoryDexClassLoader`（无 path，只能另想办法）？
+ *  - 是 npatch 自定义的某个子类？
+ *  - `pathList` 是不是 null（惰性）？
+ *
+ * 这份 trace 一行就能定性，**下一轮不用再猜**。
+ *
+ * 输出（示例）：
+ * ```
+ * CL[0] class=dalvik.system.PathClassLoader pathList=present dexPaths=1
+ * CL[1] class=java.lang.BootClassLoader pathList=absent  dexPaths=-
+ * ```
+ */
+private fun traceClassLoader(cl: ClassLoader?) {
+    var cur = cl
+    var i = 0
+    while (cur != null && i < 5) {
+        val cls = cur.javaClass.name
+        val hasPathList = runCatching {
+            cur!!.javaClass.getDeclaredField("pathList").let { f ->
+                f.isAccessible = true
+                f.get(cur) != null
+            }
+        }.getOrElse { false }
+        val dexPaths = runCatching {
+            val m = Class.forName("dalvik.system.BaseDexClassLoader")
+                .getDeclaredMethod("getDexPaths").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (m.invoke(cur) as? List<String>)?.size ?: -1
+        }.getOrElse { -1 }
+        logI("CL[$i] class=$cls pathList=${if (hasPathList) "present" else "absent"} dexPaths=$dexPaths")
+        cur = runCatching { cur!!.parent }.getOrNull()
+        i++
+    }
+    if (cl == null) logI("CL: hostClassLoader 为 null（调用方没传）")
+}
+
+/**
+ * 从 `BaseDexClassLoader.getDexPaths()` 直接取 APK 路径（ART @hide）。
+ *
+ * 与 [fromClassLoader] 的分工：本函数走**公开 API 的内部实现**，
+ * 不受 `pathList` 字段名/惰性初始化影响。
+ */
+private fun fromDexPathsApi(cl: ClassLoader?): String? {
+    if (cl == null) return null
+    var cur: ClassLoader? = cl
+    var depth = 0
+    while (cur != null && depth++ < 5) {
+        runCatching {
+            val m = Class.forName("dalvik.system.BaseDexClassLoader")
+                .getDeclaredMethod("getDexPaths").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val list = m.invoke(cur) as? List<String>
+            list?.forEach { p ->
+                val apk = firstApk(p)
+                if (apk != null) return apk
+            }
+        }
+        // InMemoryDexClassLoader 也继承 BaseDexClassLoader，但 getDexPaths 会抛
+        // （没有文件路径）—— 吞掉，继续找 parent。
+        runCatching {
+            val d = cur!!.javaClass.getDeclaredMethod("getDexPaths").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val list = d.invoke(cur) as? List<String>
+            list?.forEach { p -> firstApk(p)?.let { return it } }
+        }
         cur = runCatching { cur!!.parent }.getOrNull()
     }
     return null

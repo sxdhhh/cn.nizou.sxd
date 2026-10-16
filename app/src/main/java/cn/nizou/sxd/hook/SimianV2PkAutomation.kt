@@ -7,6 +7,8 @@ import android.webkit.WebView
 import cn.nizou.sxd.util.Simian
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
 import cn.nizou.sxd.util.PkInstantPrefs
+import cn.nizou.sxd.util.PracticeAutoPrefs
+import cn.nizou.sxd.util.H5AutoAnswer
 import cn.nizou.sxd.util.logI
 import org.json.JSONArray
 import org.json.JSONObject
@@ -179,116 +181,95 @@ internal object SimianV2PkAutomation {
      * 且中间态可能被页面自己的 SPA 路由打断）。
      */
     private fun submitInstant(webView: WebView, total: Int, seq: Long, waitPadMs: Long, intervalMs: Long) {
-        val pointsJson = JSONArray().apply {
-            points.forEach { p ->
-                put(JSONArray().apply { put(p.x.toDouble()); put(p.y.toDouble()) })
-            }
-        }
-        val script = """
-            (function(){
-              var TOTAL = $total, SEQ = $seq, WAIT = $waitPadMs, GAP = $intervalMs;
-              var points = $pointsJson;
-              var st = window.__instantStatus = { seq: SEQ, status: 'waiting-pad', total: TOTAL };
-              if (window.__instantBusy) { st.status = 'busy'; return JSON.stringify(st); }
-              window.__instantBusy = true;
-              var t0 = Date.now();
-              var unref = function(v){ return (v && typeof v === 'object' && 'value' in v) ? v.value : v; };
-              var isPad = function(p){ return !!p && typeof p.dispatchEvent === 'function' && typeof p.toData === 'function'; };
-              var storesOf = function(m){
-                var out = [];
-                if (!m || typeof m !== 'object') return out;
-                var keys = Object.getOwnPropertyNames(m);
-                for (var i=0;i<keys.length;i++){
-                  var v; try { v = m[keys[i]]; } catch(e){ continue; }
-                  if (typeof v === 'function') { try { var s = v(); if (s && typeof s === 'object') out.push(s); } catch(e){} }
-                  else if (v && typeof v === 'object') { out.push(v); }
-                }
-                return out;
-              };
-              // ① 轮询等画板（画板是懒创建的）
-              var tick = function(){
-                var pad = null, host = null;
-                try {
-                  var els = document.querySelectorAll('canvas');
-                  for (var i=0;i<els.length && !pad;i++){
-                    var c = els[i];
-                    var inst = c.__vueParentComponent || (c.__vnode && c.__vnode.component) || null;
-                    var cur = inst, d = 0;
-                    while (cur && d < 40 && !pad){
-                      var ss = cur.setupState || {};
-                      for (var k in ss){ var p = unref(ss[k]); if (isPad(p)) { pad = p; host = 'canvas:'+k; break; } }
-                      cur = cur.parent; d++;
-                    }
-                  }
-                } catch(e){}
-                if (!pad) {
-                  try {
-                    if (window.__aa_padCache && window.__aa_padCache.moduleUrl && typeof System !== 'undefined' && System.import) {
-                      System.import(window.__aa_padCache.moduleUrl).then(function(m){
-                        var ss = storesOf(m);
-                        for (var i=0;i<ss.length;i++){ var p = unref(ss[i].pad); if (isPad(p)) { window.__instantPad = p; } }
-                      }).catch(function(){});
-                    }
-                  } catch(e){}
-                  pad = window.__instantPad || null; host = pad ? 'cache-module' : null;
-                }
-                if (!pad) {
-                  if (Date.now() - t0 > WAIT) { st.status = 'pad-timeout'; st.waitedMs = Date.now()-t0; window.__instantBusy = false; return; }
-                  setTimeout(tick, 250);
-                  return;
-                }
-                st.via = host;
-                // ② 写答案（一切答案为正确答案）：把 store.recognizeConfig 的 answers 换掉
-                try {
-                  var answers = (window.__aa_instant_answers || null);
-                  if (!answers && window.aa_answers) { try { answers = JSON.parse(window.aa_answers); } catch(e){} }
-                  if (answers && answers.length) {
-                    // 逐题灌入：让页面自己的判题链在每次 endStroke 后取到正确答案
-                    window.__instantAnswers = answers;
-                    st.answers = answers.length;
-                  }
-                } catch(e){ st.answersErr = String(e); }
-                // ③ 连发全部笔画
-                st.status = 'submitting';
-                var i = 0;
-                var fire = function(){
-                  if (i >= TOTAL) {
-                    st.status = 'done'; st.costMs = Date.now()-t0;
-                    window.__instantBusy = false;
-                    return;
-                  }
-                  i++;
-                  try {
-                    var ans = (window.__instantAnswers && window.__instantAnswers[i-1]) || null;
-                    if (ans != null && 'writeContent' in (pad || {})) { try { pad.writeContent(String(ans)); } catch(e){} }
-                    pad._data = [{ points: points, penColor:'#000', minWidth:3, maxWidth:3,
-                                   velocityFilterWeight:0.7, compositeOperation:'source-over' }];
-                    pad.dispatchEvent(new CustomEvent('endStroke', { detail:{ synthetic:true, index:i } }));
-                    st.sent = i;
-                  } catch(e){ st.status = 'fire-error'; st.error = String(e && e.message); }
-                  if (GAP > 0) setTimeout(fire, GAP); else fire();
-                };
-                fire();
-              };
-              tick();
-              return JSON.stringify(st);
-            })();
-        """.trimIndent()
+        // ★★ 2026-10-16 换实现：不再「找画板 → 塞 _data → dispatchEvent」。
+        //
+        // 旧实现在真机上**必然失败**（日志 finding-pad / candidates=41，
+        // 练习页 System.import unavailable），原因是画板实例在闭包里、且懒创建。
+        //
+        // 新实现直接**劫持判题回调**：拿到 store 后调 store.onRecognize(payload)，
+        // payload 里 answer 恒 1、recognizeResult 用题目自带正确答案 ——
+        // 判对不依赖笔迹、提交不依赖画板。详见 [H5AutoAnswer] 的 KDoc。
+        val answer = Simian.answers.takeIf { it.isNotBlank() } ?: ""
+        val script = H5AutoAnswer.script(
+            correctAnswer = answer,
+            autoStroke = true,
+            pointCount = total.coerceAtLeast(1),
+        )
         webView.post {
             if (!webView.isAttachedToWindow) {
-                logI("秒结算: WebView 已离开窗口，放弃")
+                logI("秒提交: WebView 已离开窗口，放弃")
                 return@post
             }
             webView.evaluateJavascript(script) { r ->
-                logI("秒结算: 注入结果 $r")
+                logI("秒提交: 注入结果 $r")
             }
-            // 稍后回读终态（页面内是异步连发）
+            // 分两次回读状态（页面内是异步扫描 + 喂)
             handler.postDelayed({
-                webView.evaluateJavascript("JSON.stringify(window.__instantStatus||{})") { r ->
-                    logI("秒结算: 终态 $r")
+                webView.evaluateJavascript(H5AutoAnswer.STATUS_SCRIPT) { r ->
+                    logI("秒提交: 状态(1.2s) $r")
                 }
-            }, 1500L + total * intervalMs)
+            }, 1200L)
+            handler.postDelayed({
+                webView.evaluateJavascript(H5AutoAnswer.STATUS_SCRIPT) { r ->
+                    logI("秒提交: 终态 $r")
+                }
+            }, 4000L)
         }
+    }
+    /**
+     * **练习页**自动作答（2026-10-16 新增）。
+     *
+     * ## 与 PK 的区别（真机日志实证）
+     *
+     * 练习页 `leo-web-math-exercise/animation-oral.html` 是 **Vue 2.7 + 传统打包**：
+     *  - **没有 `System.import`** → PK 那套「import 候选模块找画板」必失败
+     *    （真机日志：`System.import unavailable and vue-tree miss`）；
+     *  - 画板模块 `animation-oral_<hash>.js` **内联**在同一个 bundle 里；
+     *  - 判题链与 PK **同源**：`endStroke → cc() → 原生桥 → pc(t) → onRecognize`，
+     *    判对同样是 `recognizeConfig.answers.includes(recognizeResult)`。
+     *
+     * 所以练习页直接复用 [H5AutoAnswer]（它用「扫 Vue 实例 + 包装 $addFrog」拿 store，
+     * 不依赖 `System.import`）。
+     *
+     * ## 为什么必须走 H5 而不是宿主的 QuickExercisePresenter
+     *
+     * 记忆与真机都确认：3.140+ 宿主的 `QuickExercisePresenter` **已被移除**
+     * （`PracticeHook` 会打 `QuickExercisePresenter not found in host, skip`）。
+     * 所以练习页的自动化只能在 H5 侧做。
+     *
+     * @param intervalMs 题与题之间的间隔（练习有服务端节流，不能太快）
+     */
+    fun schedulePracticeStroke(webView: WebView, intervalMs: Long) {
+        strokeSession?.let { active -> cancelStrokeSession(active.webView, "replaced by a new practice page") }
+        val session = StrokeSession(webView)
+        strokeSession = session
+        val total = Simian.strokeSubmissionCount.coerceAtLeast(1)
+        val gap = intervalMs.coerceAtLeast(300L)   // 练习下限 300ms（服务端要求每题 ≥0.3s）
+        logI("练习页自动化: 开始（题数=$total 间隔=${gap}ms alwaysTrue=${PracticeAutoPrefs.alwaysTrue}）")
+        lateinit var task: Runnable
+        task = Runnable {
+            if (strokeSession !== session || !session.tasks.remove(task)) return@Runnable
+            if (!webView.isAttachedToWindow) {
+                logI("练习页自动化取消: WebView 已离开窗口")
+                return@Runnable
+            }
+            val script = H5AutoAnswer.script(
+                correctAnswer = Simian.answers.takeIf { it.isNotBlank() } ?: "",
+                autoStroke = true,
+                pointCount = total,
+            )
+            webView.post {
+                webView.evaluateJavascript(script) { r -> logI("练习页自动化: 注入结果 $r") }
+                handler.postDelayed({
+                    webView.evaluateJavascript(H5AutoAnswer.STATUS_SCRIPT) { r ->
+                        logI("练习页自动化: 状态 $r")
+                    }
+                }, 2500L)
+            }
+            if (session.tasks.isEmpty() && strokeSession === session) strokeSession = null
+        }
+        session.tasks += task
+        handler.postDelayed(task, 800L)   // 等练习页自己的组件挂载完
     }
 
     /** 取消该 WebView 上全部待执行的笔画任务。 */
@@ -710,8 +691,7 @@ internal object SimianV2PkAutomation {
         }
         webView.evaluateJavascript(script) { result -> logI("SimianV2 $action result: " + result) }
     }
-
-    /**
+/**
      * 重试最小间隔。配置值比它小也按它走 —— 每次重试都会在页面里跑一遍
      * 「候选模块 import」，间隔太小会把页面 JS 线程打爆（真机已验证会把 PK 页打回主页）。
      */

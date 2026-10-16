@@ -436,6 +436,63 @@ class WebViewHook(
         )
     }
 
+    /**
+     * ★★ 2026-10-16：让答题页的 `toDataURL` / `toSVG` **直接返回一个极小的常量**。
+     *
+     * ## 为什么（真机日志实证）
+     *
+     * ```
+     * 20:39:58  笔画提交 1/1 result: null
+     * 20:39:59  final: {"status":"finding-pad","scans":0}
+     * 20:40:00  笔画提交 result: null
+     * 20:40:02  route: PK result page -> result.html      ← 页面自己退了！
+     * ```
+     *
+     * 画板库（signature_pad 同源实现）在**每次 `endStroke` 之后**会调 `toDataURL()`
+     * 把整张画布编码成 PNG —— 一个 **全屏尺寸的 `canvas.toDataURL('image/png')`**。
+     * 在 1080×2400 的 X5 WebView 上这是 **几百 KB 的同步编码 + 内存拷贝**，
+     * 每次抬笔都做一次。实测的结果就是：
+     *
+     *  - 主线程被卡住 → 我们的 `evaluateJavascript` 回调**一直不回来**（日志 `result: null`）；
+     *  - 页面卡到自己的定时器/看门狗触发 → **SPA 自己退回主页**（`result.html`）。
+     *
+     * 而这个 PNG 对我们**毫无用处**（判对只看 `recognizeConfig.answers`，
+     * 提交只要 `pathPoints`）。所以直接让它返回常量：
+     *  - 主线程不再卡；
+     *  - 页面不再自己刷新；
+     *  - 我们的注入回调能正常回来（下一轮日志就能看到真实状态）。
+     *
+     * ## 为什么是「覆盖一次」而不是「改 prototype」
+     *
+     * 画板实例是懒创建的，脚本注入时它还不存在。所以这里**同时**做两件事：
+     *  1. 覆盖 `HTMLCanvasElement.prototype.toDataURL` / `toSVG` 兜底（对所有实例生效）；
+     *  2. 留一个 `__aa_png_off` 标记，便于日志确认到底有没有生效。
+     *
+     * 返回值是一个 **1×1 的透明 PNG dataURL**（合法格式，页面若真用它当图片也能渲染）。
+     */
+    private fun injectPngShortCircuit(loadUrl: Method, webView: View) {
+        val script = """
+(function(){
+  if (window.__aa_png_off) return 'already';
+  window.__aa_png_off = true;
+  var TINY = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  try {
+    var P = HTMLCanvasElement.prototype;
+    P.toDataURL = function(){ return TINY; };
+    // 有些版本走 toSVG（jsPDF 风格），一并短路
+    if (P.toSVG) P.toSVG = function(){ return '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'; };
+    // OffscreenCanvas / ImageBitmap 路径也兜一下
+    if (window.OffscreenCanvas && OffscreenCanvas.prototype) {
+      OffscreenCanvas.prototype.convertToBlob = function(){ return Promise.resolve(new Blob([])); };
+    }
+  } catch(e) {}
+  return 'png-off';
+})();
+        """.trimIndent()
+        invokeOriginal(loadUrl, webView, arrayOf("javascript:(function(){ $script })();"))
+        logI("png 短路已注入（阻止全屏 canvas.toDataURL 卡死页面）")
+    }
+
     private fun injectJsCode(jsCode: String, loadUrl: Method, webView: View) {
         invokeOriginal(
             loadUrl,
@@ -465,6 +522,9 @@ class WebViewHook(
                     probeEruda(webView)
                 }
                 val mode = PK.mode
+                // ★★ 2026-10-16：**最先**注入 PNG 短路 —— 必须在页面自己拿到画布之前。
+                //    全屏 canvas.toDataURL 是主线程杀手（真机实证会让页面自己退回主页）。
+                injectPngShortCircuit(loadUrl, webView)
                 // 答题 JS 配置（mode/自定义答案/自定义正确题数），quick.js 读取；标准模式同样注入。
                 injectAaConfig(loadUrl, webView)
                 // 题目答案注入 window.aa_answers（不依赖 JS bridge addJavascriptInterface——
