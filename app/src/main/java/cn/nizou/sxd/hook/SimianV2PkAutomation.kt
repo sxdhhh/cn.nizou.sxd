@@ -180,6 +180,49 @@ internal object SimianV2PkAutomation {
     const unref = t => (t && typeof t === 'object' && 'value' in t) ? t.value : t;
     const isPad = p => !!p && typeof p.dispatchEvent === 'function' && typeof p.toData === 'function';
 
+    // ---------- ★★ 2026-10-16 跨刷新护栏（防「全量扫描 → reload → 再全量扫描」死循环） ----------
+    //
+    // 真机现象：提交后 PK 页自己退回主页（19:36:34 → 19:38:38 日志全空，随后 H5 重跑
+    // pk 主页初始化 `getUserInfo`）。机制是：全量 import 候选 → 页面被拖垮/reload →
+    // `window.__aa_padCache` **随页面销毁归零** → 下次重试又全量扫 → 永远出不去。
+    //
+    // 页内缓存挡不住 reload，所以护栏必须落到 **localStorage**（跨 reload 存活）：
+    // 同一页面代际内累计扫描次数超过 [GUARD_MAX_SCANS]，就直接放弃本页所有后续扫描，
+    // 把页面留给它自己（避免被我们打死）。
+    const GUARD_KEY = '__aa_strokeGuard';
+    // 单页累计「全量扫描」次数上限。正常一局只会扫 1~2 次（后续重试走 cache 分支不计），
+    // 所以 6 次留足余量；真出现 reload 循环时，几分钟内必然触发并停手。
+    const GUARD_MAX_SCANS = 6;
+    // 计数有效期：一局 PK 约 2 分钟，取 10 分钟确保不会跨局误伤。
+    const GUARD_TTL_MS = 10 * 60 * 1000;
+    const guardRead = () => {
+        try {
+            const raw = localStorage.getItem(GUARD_KEY);
+            if (!raw) return { n: 0, t: 0 };
+            const g = JSON.parse(raw);
+            if (!g || typeof g.n !== 'number') return { n: 0, t: 0 };
+            // 过期即归零（不同对局之间互不影响）
+            if (Date.now() - (g.t || 0) > GUARD_TTL_MS) return { n: 0, t: 0 };
+            return g;
+        } catch (e) { return { n: 0, t: 0 }; }
+    };
+    const guardHit = () => {
+        const g = guardRead();
+        g.n += 1; g.t = Date.now();
+        try { localStorage.setItem(GUARD_KEY, JSON.stringify(g)); } catch (e) {}
+        return g.n;
+    };
+    const guardReset = () => { try { localStorage.removeItem(GUARD_KEY); } catch (e) {} };
+    const scans = guardRead().n;
+    if (scans >= GUARD_MAX_SCANS) {
+        // 本页已扫太多次 —— 停手，不再 import 任何模块。
+        status.status = 'guard-stop';
+        status.scans = scans;
+        status.via = 'guard';
+        return JSON.stringify(status);
+    }
+    status.scans = scans;
+
     // ---------- 与 SimianV2 一致的提交动作 ----------
     const commit = pad => {
         pad._data = [{
@@ -196,6 +239,8 @@ internal object SimianV2PkAutomation {
         status.status = 'dispatching-end-stroke';
         pad.dispatchEvent(new CustomEvent('endStroke', { detail: { synthetic: true } }));
         status.status = 'submitted';
+        // 本局已成功提交 → 清护栏，下一局重新计数
+        guardReset();
     };
 
     // ---------- 路线 A（SimianV2 同款）：动态 import 模块取 store.pad ----------
@@ -247,8 +292,30 @@ internal object SimianV2PkAutomation {
             if (isPad(pad)) { status.via = where; return pad; }
         }
         return null;
-    };
     const PAD_CACHE = window.__aa_padCache = window.__aa_padCache || {};
+    /**
+     * 候选模块 URL —— **按“像不像画板模块”排序，不再无脑全量**。
+     *
+     * ## ★★ 2026-10-16 真因：全量 import 41 个候选 → 页面自己 reload → 死循环
+     *
+     * 真机日志时序（`auto_oral-2026-10-16.log`）：
+     *
+     * ```
+     * 19:36:32.519 笔画提交 1/1 result: {"status":"finding-pad","candidates":41}
+     * 19:36:34.020 笔画提交 1/1 失败，重试 1/6 (间隔 1500ms)
+     * 19:36:34 → 19:38:38  【日志完全空白 2 分 4 秒】
+     * 19:38:38.100 console.log "最终结果"   ← H5 自己回到了 pk 主页
+     * ```
+     *
+     * 机制：41 个候选逐个 `System.import` → Promise/网络洪水 → H5 自己 reload
+     * → `window.__aa_padCache` 随页面销毁归零 → 下次重试又全量扫 41 个 → **永远出不去**。
+     *
+     * 官方页面里真正含画板的只有 `useRecognizeBoard-legacy.<hash>.js`
+     * （实测导出 `{pad, recognizeConfig, onRecognize, initWritingPad, ...}`）。
+     * 所以这里按名字**优先挑**，上限 [MAX_CANDIDATES] 个，避免洪水。
+     */
+    const PAD_NAME_HINTS = ['useRecognizeBoard', 'useOral', 'recognizeBoard'];
+    const MAX_CANDIDATES = 6;
     const candidateUrls = () => {
         const urls = new Set();
         // 只认 PK 答题页自己的资源目录，避免把别的服务的同名 chunk 也 import 进来。
@@ -265,7 +332,17 @@ internal object SimianV2PkAutomation {
                 if (ok(n)) urls.add(n);
             });
         } catch (e) {}
-        return Array.from(urls);
+        const all = Array.from(urls);
+        // 排序：名字含 hint 的排最前（画板模块），其余按原顺序跟在后面且**截断**。
+        const score = u => {
+            const base = u.split('/').pop().toLowerCase();
+            for (let i = 0; i < PAD_NAME_HINTS.length; i++) {
+                if (base.indexOf(PAD_NAME_HINTS[i].toLowerCase()) >= 0) return i;
+            }
+            return PAD_NAME_HINTS.length;
+        };
+        all.sort((a, b) => score(a) - score(b));
+        return all.slice(0, MAX_CANDIDATES);
     };
     /**
      * 取模块的 store（`m.d()`）。
@@ -273,9 +350,16 @@ internal object SimianV2PkAutomation {
      * 命中策略（三级，越靠后代价越低）：
      *  1. 先只试**已记住的模块**（上次扫描确认「store 上有 pad 槽位」的那个）——
      *     重试时只 import 1 个，不再全量扫描；
-     *  2. 没记住才做**全量扫描**，并记下「store 上有 pad 键」的模块 URL；
-     *  3. 全量扫描过一遍仍无所获就置 `scanDone`，后续 attempt 不再重复扫描
-     *     （模块清单在同一页面生命周期内是静态的，重复扫没有新信息）。
+     *  2. 没记住才做**受限扫描**（[candidateUrls] 已排序+截断），并记下
+     *     「store 上有 pad 键」的模块 URL；
+     *  3. 已扫过就置 `scanDone`，后续 attempt 不再重复扫描。
+     *
+     * ## ★★ 2026-10-16：画板是**懒创建**的，必须每次重查缓存模块
+     *
+     * `useRecognizeBoard` 里的 `pad` 是 `ref()`，只有组件把它挂到 canvas 上
+     * （`initWritingPad(canvas)`）之后才有值。首次提交时它常常还是 null。
+     * 所以「记住模块 URL」后，**每次重试都要重新 import 那一个模块并重查 pad**，
+     * 不能因为「扫过一次」就放弃。
      */
     const tryImportRoute = async () => {
         // 1) 只试记住的那个模块（重试时只 import 1 个，不再全量扫描）
@@ -286,14 +370,19 @@ internal object SimianV2PkAutomation {
                 if (pad) return pad;
             } catch (e) {}
             status.cacheMiss = true;
+            // ★ 缓存模块里还没挂上画板（懒创建）→ 本轮直接返回，等下一次重试再来。
+            //   不要再回退到全量扫描，否则就回到「import 洪水 → reload」的死循环。
+            status.padLazy = true;
             return null;
         }
         // 2) 已扫过且没结果 —— 不再重复扫描（避免 Promise 洪水打爆页面）
         if (PAD_CACHE.scanDone) { status.scanSkipped = true; return null; }
 
-        // 3) 全量扫描（每个页面生命周期只做一次）
+        // 3) 受限扫描（每个页面生命周期只做一次，且候选已按名排序+截断）
         const urls = candidateUrls();
         status.candidates = urls.length;
+        // 跨刷新护栏计数：真正要 import 一批候选时才算一次「扫描」
+        status.scanCount = guardHit();
         PAD_CACHE.scanDone = true;
         for (const u of urls) {
             let m = null;
@@ -306,6 +395,7 @@ internal object SimianV2PkAutomation {
             }
         }
         return null;
+    };
     };
     // ---------- 路线 B（兜底）：遍历 Vue 组件树 / 全局 ----------
     let hitSeen = null;
@@ -447,7 +537,18 @@ internal object SimianV2PkAutomation {
 
     /**
      * 全局重试上限（不受 `simianv2_retry_max` 配置影响）。
-     * 旧行为在 quickSubmit 下上限是 2000，实测会把 PK 页面打回主页。
+     *
+     * ## 为什么从 6 提到 20（2026-10-16）
+     *
+     * 旧值 6 是在「每次重试都全量 import 候选」的前提下定的 —— 那时重试必须极少。
+     * 现在重试路径分两种，成本天差地别：
+     *
+     *  - **cache 分支**（已有 `PAD_CACHE.moduleUrl`）：只 `import` **1 个**模块 + 重查 pad，
+     *    几乎无成本 → 可以多试几次，等画板懒创建完成；
+     *  - **扫描分支**：按名排序后最多 6 个候选，且跨刷新护栏（`GUARD_MAX_SCANS=6`）兜底。
+     *
+     * 画板是 `initWritingPad(canvas)` 之后才有值的 `ref`，页面刚加载完常常还是 null。
+     * 20 × 1.5s ≈ 30 秒窗口，足够等它挂上；真出问题也有护栏叫停。
      */
-    private val MAX_TOTAL_ATTEMPTS = 6
+    private val MAX_TOTAL_ATTEMPTS = 20
 }

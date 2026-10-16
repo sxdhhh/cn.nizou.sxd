@@ -55,20 +55,29 @@ class SimianV2QuickAnswerHook(self: XposedInterface, classLoader: ClassLoader) :
     override fun startHook() {
         // ★★ 自己保证 DexKit 一定被启动。
         //
-        // 真机证据（2026-10-01，2.0.4-98810b14）：日志里 `DexKit: bootstrap from attach`
-        // **一行都没有**，而 correct-answer 一路 `dexKitReady=false` 到放弃。
-        // 也就是说把启动放在 `Application.attach` / `Activity onResume` 里都**不可靠**
-        // （宿主走 npatch 借壳，这些回调不一定触发）。
+        // 真机证据（2026-10-01）：日志里 `DexKit: bootstrap from attach` **一行都没有**，
+        // 而 correct-answer 一路 `dexKitReady=false` 到放弃 —— 说明把启动放在
+        // `Application.attach` / `Activity onResume` 里都**不可靠**（宿主走 npatch 借壳）。
         //
-        // 这里直接**同步启动**：拿当前进程的 Application（`currentApplication()` 反射
-        // `ActivityThread.currentApplication`，在任何已注入进程都可用），
-        // 取其 `applicationInfo.sourceDir` —— 那就是宿主 APK 路径。
-        runCatching {
-            val app = cn.nizou.sxd.util.currentApplication()
-            val apkPath = app.applicationInfo?.sourceDir
-            logI("DexKit: bootstrap from QuickAnswerHook, apkPath=$apkPath")
-            if (apkPath != null) DexKitCoordinator.start(apkPath)
-        }.onFailure { logI("DexKit: bootstrap from QuickAnswerHook failed: ${it.message}") }
+        // ★★ 2026-10-16 修复：原实现是
+        //     val app = currentApplication()            // 返回 null 也不抛
+        //     val apkPath = app.applicationInfo?.sourceDir   // ← 在 null 上取属性 → NPE
+        // 真机日志（auto_oral-2026-10-16.log）：
+        //     DexKit: bootstrap from QuickAnswerHook failed:
+        //       Attempt to invoke virtual method 'java.lang.Class java.lang.Object.getClass()'
+        //       on a null object reference
+        // `runCatching` 把 NPE 吞了 → `DexKitCoordinator.start()` **从未被调用**
+        // → DexKit 永不就绪 → 「任何答案为正确答案」「自定义分数」整条静默失效。
+        //
+        // 改用 [hostApkPath]（多路兜底，取不到返回 null 而不是抛），并且**失败也打日志**，
+        // 让下一轮真机一眼看出「没拿到路径」还是「拿到了但 init 失败」。
+        val apkPath = cn.nizou.sxd.util.hostApkPath()
+        logI("DexKit: bootstrap from QuickAnswerHook, apkPath=$apkPath")
+        if (apkPath != null) {
+            DexKitCoordinator.start(apkPath)
+        } else {
+            logI("DexKit: bootstrap 失败 —— hostApkPath() 返回 null（借壳进程取不到 Application）")
+        }
 
         // 不要只依赖 addReadyListener：DexKit 失败时它永不回调（旧版永久静默的根因）。
         // 这里直接启动自轮询，ready 回调只用来「提前触发一次」。

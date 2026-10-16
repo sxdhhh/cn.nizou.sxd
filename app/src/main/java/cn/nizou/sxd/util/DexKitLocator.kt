@@ -72,7 +72,9 @@ object DexKitLocator {
 
     /** 从模块 APK 的 `lib/<abi>/libdexkit.so` 解压到 `codeCacheDir`。 */
     private fun extractDexKitSo(): File? = runCatching {
-        val ctx = currentApplication()
+        // ★★ 2026-10-16：用 *_OrNull（借壳进程里 currentApplication() 可能是 null，
+        //    旧写法 `val ctx = currentApplication()` 后紧跟 `ctx.codeCacheDir` 会 NPE）。
+        val ctx = currentApplicationOrNull() ?: return@runCatching null
         // 模块 APK 路径（onModuleLoaded 里已存好）
         val moduleApk = XposedInit.modulePath
         val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"

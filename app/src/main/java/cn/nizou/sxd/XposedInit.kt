@@ -192,8 +192,9 @@ class XposedInit : XposedModule() {
                     // 并**显式打日志**，真机可确认 DexKit 到底起没起。
                     val dexKitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
                     runCatching {
-                        val ctx = chain.thisObject as? android.content.Context
-                        val apkPath = ctx?.applicationInfo?.sourceDir
+                        // ★★ 2026-10-16：改走 hostApkPath()（多路兜底 —— 借壳进程里
+                        //    `chain.thisObject as? Context` 可能拿不到 applicationInfo）。
+                        val apkPath = cn.nizou.sxd.util.hostApkPath()
                         log(Log.INFO, "AutoOral", "DexKit: bootstrap from attach, apkPath=$apkPath")
                         if (apkPath != null && dexKitStarted.compareAndSet(false, true)) {
                             DexKitCoordinator.start(apkPath)
