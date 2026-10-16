@@ -24,7 +24,7 @@ fun AboutScreen(onBack: () -> Unit) {
     ) {
         item {
             SegmentedColumn(title = "关于") {
-                BaseWidget(title = "Github", onClick = { context.openGithub() })
+                BaseWidget(title = "LocalHub", onClick = { context.openGithub() })
                 BaseWidget(title = "版本", description = BuildConfig.VERSION_NAME)
             }
         }

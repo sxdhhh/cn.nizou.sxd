@@ -38,8 +38,17 @@ android {
 
     defaultConfig {
         applicationId = "cn.nizou.sxd"
-        // 下限受 miuix-blur 0.9.4-rc01 的 manifest（minSdkVersion 33）约束，见 CI run 34990383604
-        minSdk = 33
+        // ★★ 2026-10-16：minSdk 从 33（Android 13）降到 28（Android 9）。
+        //
+        // 障碍：`miuix-blur`/`miuix-nav`/`miuix-shader` 的 AAR manifest 写死
+        // `android:minSdkVersion="33"`（两版 0.9.4 与 0.9.4-rc01 都一样，已解开 AAR 核对）。
+        // 直接降会让 manifest merger 失败，所以：
+        //   1. manifest 里加 `tools:overrideLibrary` 显式放行这三个库；
+        //   2. **运行时按 API 版本降级**底栏效果 —— API < 33 时
+        //      `LiquidGlass` / `Blur` 一律回落 `None`（纯色），不再调用 miuix 的
+        //      `drawBackdrop` / `layerBackdrop`（其内部走 RenderEffect / 硬件模糊，33 才有）。
+        //      见 [cn.nizou.sxd.ui.theme.ThemeSettings] 的 `effectiveBottomBarMode`。
+        minSdk = 28
         targetSdk = 37
         versionCode = (project.findProperty("versionCode") as String? ?: versionProps.getProperty("versionCode", "20")).toInt()
         versionName = project.findProperty("versionName") as String? ?: versionProps.getProperty("versionName", "1.7.3")

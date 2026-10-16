@@ -157,7 +157,7 @@ fun ModuleMainScreen(
             LauncherCard(
                 icon = MaterialSymbols.Outlined.Public,
                 title = "GitHub",
-                description = "github.com/sxd91/nizou",
+                description = "sxd91.kdns.fr/sxd/cn.nizou.sxd",
                 onClick = { context.openGithub() }
             )
 

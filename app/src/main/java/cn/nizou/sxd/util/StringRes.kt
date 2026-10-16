@@ -25,6 +25,7 @@ class StringRes(private val resources: Resources) {
     val KEY_PK_SETTLE_ENABLED = resString(R.string.key_pk_settle_enabled)
     val KEY_H5_DEBUG_CONSOLE = resString(R.string.key_h5_debug_console)
     val KEY_CUSTOM_QUESTION_COUNT = resString(R.string.key_custom_question_count)
+    /** 注入面板「关于」组的仓库入口（键名保留 `github` 以免破坏既有 prefs/xml 绑定；显示名已是 LocalHub）。 */
     val KEY_GITHUB = resString(R.string.key_github)
     val KEY_VERSION = resString(R.string.key_version)
     val KEY_GOTO_SETTINGS = resString(R.string.key_goto_settings)

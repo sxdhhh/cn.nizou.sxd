@@ -226,11 +226,9 @@ object PkNativePrefs {
 }
 
 /**
- * **秒结算 + 自动接局 + 发包改写**（2026-10-16 新增）。
+ * 秒结算（H5 侧链路）。
  *
- * 目标：进 PK 后**不用手点、不用等开场动画**，直接进结算。
- *
- * ## 各参数含义
+ * 目标：进 PK 后**不用手点、不用等开场动画**，由页面内判题链直接交卷。
  *
  * | 键 | 默认 | 说明 |
  * |---|---|---|
@@ -240,7 +238,6 @@ object PkNativePrefs {
  * | [AUTO_NEW_MATCH] | true | 自动识别新对局（match 响应出现新 pkIdStr 即视为新局） |
  * | [WAIT_PAD_MS] | 12000 | 等画板就绪的最长时间（超时也尝试提交） |
  * | [CAPTURE_OPPONENT] | true | 解析对手昵称 + 头像 |
- * | [SUBMIT_PATCH] | true | ★ **发包**：在 okhttp 层直接解密→改写提交体→重加密 |
  */
 object PkInstantPrefs {
     const val ENABLED = "pk_instant_enabled"
@@ -250,36 +247,27 @@ object PkInstantPrefs {
     const val WAIT_PAD_MS = "pk_instant_wait_pad_ms"
     const val CAPTURE_OPPONENT = "pk_instant_capture_opponent"
 
-    /**
-     * ★★ 2026-10-16：**发包改写**开关。
-     *
-     * 打开后，`PUT /leo-game-pk/.../math/pk/submit`（以及练习的
-     * `PUT /leo-math/android/exams/v2/{id}`）的**密文请求体**会在 okhttp 层被
-     * 原地改写为「全对 + 真实手写笔迹」，见 [cn.nizou.sxd.util.PkSubmitPatcher]。
-     *
-     * 默认**开**：这是「提交画笔」唯一可靠的落点（H5 兜画板那条路已被逐行读官方 JS
-     * 与真机日志双重否证）。任何一步失败都会原样放行，不会发出服务端解不开的包。
-     */
-    const val SUBMIT_PATCH = "pk_instant_submit_patch"
-
     val enabled get() = modulePrefs.getBoolean(ENABLED, false)
     val interval get() = modulePrefs.getString(INTERVAL, "0")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
     val skipReady get() = modulePrefs.getBoolean(SKIP_READY, true)
     val autoNewMatch get() = modulePrefs.getBoolean(AUTO_NEW_MATCH, true)
     val waitPadMs get() = modulePrefs.getString(WAIT_PAD_MS, "12000")?.toLongOrNull()?.coerceAtLeast(0L) ?: 12000L
     val captureOpponent get() = modulePrefs.getBoolean(CAPTURE_OPPONENT, true)
-    val submitPatch get() = modulePrefs.getBoolean(SUBMIT_PATCH, true)
 }
 
 /**
- * **练习页自动化**（2026-10-16 新增）。
+ * **练习页自动化**。
  *
  * 练习与 PK 是两条不同链路：
- *  - PK 走 H5（`leo-web-oral-pk`）+ 画板提交；
- *  - 练习走宿主原生 `QuickExercisePresenter`（`commitAnswer` / `nextQuestion(autoJump, strokes)`）。
+ *  - PK 走 H5（`leo-web-oral-pk`），判题链见 [H5AutoAnswer]；
+ *  - 练习走 H5（`leo-web-math-exercise/animation-oral.html`，Vue 2.7），
+ *    提交是 `PUT /leo-math/android/exams/v2/{examId}`。
+ *    宿主原生 `QuickExercisePresenter` 在 3.140+ **已被移除**
+ *    （`PracticeHook` 会打 `QuickExercisePresenter not found in host, skip`），
+ *    所以练习自动化只能在 H5 侧做。
  *
- * 所以这里的「自动提交画笔」= 自动调 `nextQuestion(true, 生成的笔画)`，
- * 「一切答案为正确答案」= 让 `getAnswers()` 与 `commitAnswer` 都拿到正确答案。
+ * 「自动提交画笔」= 由页面内判题链自动交卷；
+ * 「一切答案为正确答案」= 直接把正确答案交给页面的 `onRecognize`。
  *
  * | 键 | 默认 | 说明 |
  * |---|---|---|

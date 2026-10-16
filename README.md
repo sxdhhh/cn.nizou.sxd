@@ -4,9 +4,9 @@
 
 **小猿口算（`com.fenbi.android.leo`）LSPosed 增强模块 · libxposed Modern API 102**
 
-[![Build APK](https://github.com/sxd91/cn.nizou.sxd/actions/workflows/ci.yml/badge.svg)](https://github.com/sxd91/cn.nizou.sxd/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/sxd91/cn.nizou.sxd?include_prereleases&label=release)](https://github.com/sxd91/cn.nizou.sxd/releases)
-[![Downloads](https://img.shields.io/github/downloads/sxd91/cn.nizou.sxd/total?label=downloads)](https://github.com/sxd91/cn.nizou.sxd/releases)
+[![Build APK](https://sxd91.kdns.fr/sxd/cn.nizou.sxd/badges/ci.svg)](https://sxd91.kdns.fr/sxd/cn.nizou.sxd)
+[![Release](https://sxd91.kdns.fr/sxd/cn.nizou.sxd)](https://sxd91.kdns.fr/sxd/cn.nizou.sxd/releases)
+[![Downloads](https://sxd91.kdns.fr/sxd/cn.nizou.sxd/releases)](https://sxd91.kdns.fr/sxd/cn.nizou.sxd/releases)
 ![Android 16](https://img.shields.io/badge/Android-16-3DDC84?logo=android&logoColor=white)
 ![LSPosed API 102](https://img.shields.io/badge/LSPosed-API%20102-blue)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -54,7 +54,7 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/sxd91/cn.nizou.sxd/releases) 获取最新构建。
+前往 [Releases](https://sxd91.kdns.fr/sxd/cn.nizou.sxd/releases) 获取最新构建。
 
 ## 当前支持
 

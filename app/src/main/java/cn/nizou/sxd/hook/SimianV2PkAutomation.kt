@@ -78,49 +78,21 @@ internal object SimianV2PkAutomation {
     fun scheduleStroke(webView: WebView, firstDelay: Long) {
         strokeSession?.let { active -> cancelStrokeSession(active.webView, "replaced by a new exercise page") }
 
-        // ★★ 2026-10-16 秒结算优先：开了「秒结算」就整包一次交，不再按题滚。
-        if (PkInstantPrefs.enabled) {
-            scheduleInstant(webView)
-            return
-        }
-
-        val rewrittenSet = SimianV2AutomationPrefs.linkedCustomAnswer
-        val nativeN = PkNativeSession.nativeQuestionCount
-        val countSource = when {
-            rewrittenSet -> "rewrite"
-            nativeN > 0 -> "native-match"
-            else -> "config"
-        }
-        val total = when {
-            rewrittenSet -> Simian.strokeSubmissionCount
-            nativeN > 0 -> nativeN
-            else -> Simian.strokeSubmissionCount
-        }
-        val interval = SimianV2AutomationPrefs.submitInterval.coerceAtLeast(0L)
-        val effectiveFirst =
-            if (SimianV2AutomationPrefs.quickSubmit) SimianV2AutomationPrefs.quickDelay.coerceAtLeast(0L)
-            else firstDelay.coerceAtLeast(0L)
-        val session = StrokeSession(webView)
-        strokeSession = session
-        repeat(total) { index ->
-            lateinit var task: Runnable
-            task = Runnable {
-                if (strokeSession !== session || !session.tasks.remove(task)) return@Runnable
-                if (!webView.isAttachedToWindow) {
-                    logI("SimianV2 笔画提交失败：WebView已经离开窗口")
-                    return@Runnable
-                }
-                submitWithRetry(webView, index + 1, total, 0, SimianV2AutomationPrefs.quickSubmit)
-                if (session.tasks.isEmpty() && strokeSession === session) strokeSession = null
-            }
-            session.tasks += task
-            handler.postDelayed(task, effectiveFirst + index * interval)
-        }
-        logI("SimianV2 stroke session scheduled: $total first=${effectiveFirst}ms interval=${interval}ms (source=$countSource)")
+        // ★★ 2026-10-16【重要修正】这里**无条件**走 v3 提交链（H5AutoAnswer）。
+        //
+        // 曾经写成 `if (PkInstantPrefs.enabled) scheduleInstant(...) else 旧逐题脚本`，
+        // 结果真机上 `pk_instant_enabled=false` → 每次都走**旧脚本**：它只往 pad._data 塞
+        // 一组固定点 + 派发合成 `endStroke`，然后**自己**把
+        // `window.__strokeSubmitStatus.status` 写成 `'submitted'` ——
+        // 那是**假成功**：页面根本没走 recognize → onRecognize → 提交链，
+        // 所以判完不跳转结算页（真机日志 `status:"submitted"` 却停在答题页）。
+        //
+        // 现在不再有「秒结算」与「自动提交画笔」两条路：只有一条正确的路。
+        scheduleInstant(webView)
     }
 
     /**
-     * **秒结算**：识别新对局 → 等画板就绪 → 把整包答案一次交上去。
+     * **提交提交链**：识别新对局 → 等 store/pad 就绪 → 把整包答案交上去。
      *
      * ## 与「自动提交笔画」的区别
      *
@@ -189,11 +161,19 @@ internal object SimianV2PkAutomation {
         // 新实现直接**劫持判题回调**：拿到 store 后调 store.onRecognize(payload)，
         // payload 里 answer 恒 1、recognizeResult 用题目自带正确答案 ——
         // 判对不依赖笔迹、提交不依赖画板。详见 [H5AutoAnswer] 的 KDoc。
-        val answer = Simian.answers.takeIf { it.isNotBlank() } ?: ""
+        // ★★ 2026-10-16：`correctAnswer` 一律留空 —— 让脚本**每题**从页面自己的
+        // `recognizeConfig.answers[0]` 取真实答案。
+        //
+        // 曾经传 `Simian.answers`（用户的「自定义答案」，默认 "1"）：
+        //   - 会把真实答案覆盖成 "1"；
+        //   - 页面判对是 `answers.includes(recognizeResult)`，真实答案是 ["42"] 时
+        //     `includes("1")` 为假 → 判错 → 不结算。
+        // 现在由脚本自取，不再有覆盖问题。
         val script = H5AutoAnswer.script(
-            correctAnswer = answer,
-            autoStroke = true,
-            pointCount = total.coerceAtLeast(1),
+            correctAnswer = "",
+            pointCount = total.coerceAtLeast(0),
+            intervalMs = intervalMs,
+            waitPadMs = waitPadMs,
         )
         webView.post {
             if (!webView.isAttachedToWindow) {
@@ -203,7 +183,7 @@ internal object SimianV2PkAutomation {
             webView.evaluateJavascript(script) { r ->
                 logI("秒提交: 注入结果 $r")
             }
-            // 分两次回读状态（页面内是异步扫描 + 喂)
+            // 分两次回读状态（页面内是异步扫描 + 交卷）
             handler.postDelayed({
                 webView.evaluateJavascript(H5AutoAnswer.STATUS_SCRIPT) { r ->
                     logI("秒提交: 状态(1.2s) $r")
@@ -254,9 +234,10 @@ internal object SimianV2PkAutomation {
                 return@Runnable
             }
             val script = H5AutoAnswer.script(
-                correctAnswer = Simian.answers.takeIf { it.isNotBlank() } ?: "",
-                autoStroke = true,
-                pointCount = total,
+                correctAnswer = "",
+                pointCount = 0,
+                intervalMs = gap,
+                waitPadMs = 12_000L,
             )
             webView.post {
                 webView.evaluateJavascript(script) { r -> logI("练习页自动化: 注入结果 $r") }
@@ -283,371 +264,6 @@ internal object SimianV2PkAutomation {
         if (cancelled > 0) logI("SimianV2 stroke session cancelled: $cancelled ($reason)")
     }
 
-    /**
-     * 带重试的笔画提交（**带节流**）。
-     *
-     * ## ★★ 2026-10-01 关键修复：重试过密会把 PK 答题页「打回主页」
-     *
-     * 真机现象：提交后 PK 页面直接退回 PK 主页。
-     *
-     * 真因：`submitStrokeOnce` 每次都会在页面里跑「扫全部模块候选 → 逐个 `System.import`」，
-     * 真机实测 `candidates=42`。而重试间隔默认只有 **20ms**，`retryMax` 默认 **10**
-     * （`quickSubmit` 时上限是 **2000**！）→ 一秒内发起几十次全量 import，
-     * 442 次 import 的 Promise 洪水把页面 JS 线程与网络栈打爆，
-     * 页面自身逻辑（心跳/路由）随之超时 → SPA 自己退回 `pk.html` 主页。
-     *
-     * 修法（三重节流，任意一条生效即停止重试）：
-     *  1. **最小重试间隔 [MIN_RETRY_DELAY_MS]**（默认 1500ms，配置值更小也不低于它）；
-     *  2. **全局重试上限 [MAX_TOTAL_ATTEMPTS]**（默认 6）—— 不管 `retryMax` 配多大；
-     *  3. **页面内候选探测只做一次**：第一次尝试后，把命中结果记忆在页面
-     *     `window.__aa_padCache`，后续 attempt 直接复用，不再重复 import 全量候选。
-     */
-    private fun submitWithRetry(webView: WebView, index: Int, total: Int, attempt: Int, quick: Boolean) {
-        if (!webView.isAttachedToWindow) return
-        if (attempt >= MAX_TOTAL_ATTEMPTS) {
-            logI("SimianV2 笔画提交 $index/$total 失败，已达全局重试上限 $MAX_TOTAL_ATTEMPTS（停止，避免打爆页面）")
-            return
-        }
-        submitStrokeOnce(webView, index, total) { ok ->
-            if (ok) return@submitStrokeOnce
-            val configured = if (quick) 150L else SimianV2AutomationPrefs.retryDelay.coerceAtLeast(0L)
-            val rd = configured.coerceAtLeast(MIN_RETRY_DELAY_MS)
-            logI("SimianV2 笔画提交 $index/$total 失败，重试 ${attempt + 1}/$MAX_TOTAL_ATTEMPTS (间隔 ${rd}ms)")
-            handler.postDelayed({ submitWithRetry(webView, index, total, attempt + 1, quick) }, rd)
-        }
-    }
-
-    /** 执行一次笔画提交，延迟读最终状态并回调 ok。 */
-    private fun submitStrokeOnce(webView: WebView, index: Int, total: Int, onDone: (Boolean) -> Unit) {
-        if (!webView.isAttachedToWindow) {
-            logI("SimianV2 笔画提交失败：WebView已经离开窗口")
-            return
-        }
-        val startTime = System.currentTimeMillis()
-        val pointsJson = JSONArray().apply {
-            points.forEachIndexed { pointIndex, point ->
-                put(JSONObject().apply {
-                    put("x", point.x.toDouble())
-                    put("y", point.y.toDouble())
-                    put("pressure", 0)
-                    put("time", startTime + pointIndex * 8L)
-                })
-            }
-        }
-        // 注意：脚本内**不要**再出现 `${...}` Kotlin 模板拼接；用 $pointsJson 一处足够。
-        // 内嵌 JS 一律避免正则字面量（历史事故：模板渲染后语法错误导致整段注入失效）。
-        val script = """
-(() => {
-    const points = $pointsJson;
-    const status = window.__strokeSubmitStatus = { status: 'finding-pad', pointCount: points.length };
-    const unref = t => (t && typeof t === 'object' && 'value' in t) ? t.value : t;
-    const isPad = p => !!p && typeof p.dispatchEvent === 'function' && typeof p.toData === 'function';
-
-    // ---------- ★★ 2026-10-16 跨刷新护栏（防「全量扫描 → reload → 再全量扫描」死循环） ----------
-    //
-    // 真机现象：提交后 PK 页自己退回主页（19:36:34 → 19:38:38 日志全空，随后 H5 重跑
-    // pk 主页初始化 `getUserInfo`）。机制是：全量 import 候选 → 页面被拖垮/reload →
-    // `window.__aa_padCache` **随页面销毁归零** → 下次重试又全量扫 → 永远出不去。
-    //
-    // 页内缓存挡不住 reload，所以护栏必须落到 **localStorage**（跨 reload 存活）：
-    // 同一页面代际内累计扫描次数超过 [GUARD_MAX_SCANS]，就直接放弃本页所有后续扫描，
-    // 把页面留给它自己（避免被我们打死）。
-    const GUARD_KEY = '__aa_strokeGuard';
-    // 单页累计「全量扫描」次数上限。正常一局只会扫 1~2 次（后续重试走 cache 分支不计），
-    // 所以 6 次留足余量；真出现 reload 循环时，几分钟内必然触发并停手。
-    const GUARD_MAX_SCANS = 6;
-    // 计数有效期：一局 PK 约 2 分钟，取 10 分钟确保不会跨局误伤。
-    const GUARD_TTL_MS = 10 * 60 * 1000;
-    const guardRead = () => {
-        try {
-            const raw = localStorage.getItem(GUARD_KEY);
-            if (!raw) return { n: 0, t: 0 };
-            const g = JSON.parse(raw);
-            if (!g || typeof g.n !== 'number') return { n: 0, t: 0 };
-            // 过期即归零（不同对局之间互不影响）
-            if (Date.now() - (g.t || 0) > GUARD_TTL_MS) return { n: 0, t: 0 };
-            return g;
-        } catch (e) { return { n: 0, t: 0 }; }
-    };
-    const guardHit = () => {
-        const g = guardRead();
-        g.n += 1; g.t = Date.now();
-        try { localStorage.setItem(GUARD_KEY, JSON.stringify(g)); } catch (e) {}
-        return g.n;
-    };
-    const guardReset = () => { try { localStorage.removeItem(GUARD_KEY); } catch (e) {} };
-    const scans = guardRead().n;
-    if (scans >= GUARD_MAX_SCANS) {
-        // 本页已扫太多次 —— 停手，不再 import 任何模块。
-        status.status = 'guard-stop';
-        status.scans = scans;
-        status.via = 'guard';
-        return JSON.stringify(status);
-    }
-    status.scans = scans;
-
-    // ---------- 与 SimianV2 一致的提交动作 ----------
-    const commit = pad => {
-        pad._data = [{
-            points: points, penColor: '#000', minWidth: 3, maxWidth: 3,
-            velocityFilterWeight: 0.7, compositeOperation: 'source-over'
-        }];
-        if ('_isEmpty' in pad) pad._isEmpty = false;
-        try {
-            if (typeof pad._fromData === 'function') {
-                pad._fromData(pad._data, pad._drawCurve.bind(pad), pad._drawDot.bind(pad));
-            }
-        } catch (e) {}
-        if ('_isEmpty' in pad) pad._isEmpty = false;
-        status.status = 'dispatching-end-stroke';
-        pad.dispatchEvent(new CustomEvent('endStroke', { detail: { synthetic: true } }));
-        status.status = 'submitted';
-        // 本局已成功提交 → 清护栏，下一局重新计数
-        guardReset();
-    };
-
-    // ---------- 路线 A（SimianV2 同款）：动态 import 模块取 store.pad ----------
-    //
-    // ⚠️ 代价很高：真机 candidates=42，逐个 import 会产生大量 Promise。
-    // 所以**结果缓存到 window.__aa_padCache**，重试时不再重复 import 全量候选
-    // （否则重试会把页面 JS 线程打爆，SPA 自己退回主页 —— 真机已复现）。
-    /**
-     * 取模块导出的 store 对象集合。
-     *
-     * ## ★★ 2026-10-01 真因：导出名不是 `d`
-     *
-     * SimianV2 写死了 `module.d?.()` **和** `index-legacy.DMgv2yXx.js` 这个 hash。
-     * 官方每次发版 hash 与导出名都会变 —— **本机这一版的导出名是 `b`**，真机取证
-     * （`/root/work/pkassets2/useRecognizeBoard-legacy.D1CLb53q.js` 尾部原文）：
-     *
-     * ```js
-     * e("b", () => ({ pad: I, writeContent: G, recognizeConfig: Q, onRecognize: J,
-     *                 performanceTimestamp: q, initWritingPad: $, disposeWritingPad: tt,
-     *                 resetCanvas: lt, resetServerCanvas: et, setOnRecognize: xt }))
-     * ```
-     *
-     * 写死 `d` → store 恒为 null → 42 个候选逐个 import 全部拿不到 pad
-     * （真机 `{"status":"finding-pad","candidates":42}`），叠加重试就是 Promise 洪水，
-     * 把 PK 答题页的 JS 线程打爆 → SPA 自己退回 `pk.html` 主页。
-     *
-     * 所以这里**不写死任何导出名**：遍历模块的全部导出，函数就地调用、对象直接用，
-     * 谁返回含 `pad` 的 store 就用谁（官方再改导出名也不会失效）。
-     */
-    const storesOf = m => {
-        const out = [];
-        if (!m || typeof m !== 'object') return out;
-        for (const k of Object.getOwnPropertyNames(m)) {
-            let v;
-            try { v = m[k]; } catch (e) { continue; }
-            if (typeof v === 'function') {
-                // store 工厂（本机为 `b`，SimianV2 那版为 `d`，将来还可能是别的）
-                try { const s = v(); if (s && typeof s === 'object') out.push(s); } catch (e) {}
-            } else if (v && typeof v === 'object') {
-                out.push(v);
-            }
-        }
-        return out;
-    };
-    /** 在模块里找画板：遍历所有 store，取第一个 pad 可判定的。 */
-    const padFrom = (m, where) => {
-        for (const store of storesOf(m)) {
-            const pad = unref(store.pad);
-            if (isPad(pad)) { status.via = where; return pad; }
-        }
-        return null;
-    };
-    const PAD_CACHE = window.__aa_padCache = window.__aa_padCache || {};
-    /**
-     * 候选模块 URL —— **按“像不像画板模块”排序，不再无脑全量**。
-     *
-     * ## ★★ 2026-10-16 真因：全量 import 41 个候选 → 页面自己 reload → 死循环
-     *
-     * 真机日志时序（`auto_oral-2026-10-16.log`）：
-     *
-     * ```
-     * 19:36:32.519 笔画提交 1/1 result: {"status":"finding-pad","candidates":41}
-     * 19:36:34.020 笔画提交 1/1 失败，重试 1/6 (间隔 1500ms)
-     * 19:36:34 → 19:38:38  【日志完全空白 2 分 4 秒】
-     * 19:38:38.100 console.log "最终结果"   ← H5 自己回到了 pk 主页
-     * ```
-     *
-     * 机制：41 个候选逐个 `System.import` → Promise/网络洪水 → H5 自己 reload
-     * → `window.__aa_padCache` 随页面销毁归零 → 下次重试又全量扫 41 个 → **永远出不去**。
-     *
-     * 官方页面里真正含画板的只有 `useRecognizeBoard-legacy.<hash>.js`
-     * （实测导出 `{pad, recognizeConfig, onRecognize, initWritingPad, ...}`）。
-     * 所以这里按名字**优先挑**，上限 [MAX_CANDIDATES] 个，避免洪水。
-     */
-    const PAD_NAME_HINTS = ['useRecognizeBoard', 'useOral', 'recognizeBoard'];
-    const MAX_CANDIDATES = 6;
-    const candidateUrls = () => {
-        const urls = new Set();
-        // 只认 PK 答题页自己的资源目录，避免把别的服务的同名 chunk 也 import 进来。
-        const want = '/bh5/leo-web-oral-pk/assets/';
-        const ok = n => typeof n === 'string' && n.indexOf(want) >= 0 && n.slice(-3) === '.js';
-        try {
-            if (typeof System !== 'undefined' && typeof System.entries === 'function') {
-                System.entries().forEach((v, k) => { if (ok(k)) urls.add(k); });
-            }
-        } catch (e) {}
-        try {
-            performance.getEntriesByType('resource').forEach(e => {
-                const n = e && e.name ? e.name : '';
-                if (ok(n)) urls.add(n);
-            });
-        } catch (e) {}
-        const all = Array.from(urls);
-        // 排序：名字含 hint 的排最前（画板模块），其余按原顺序跟在后面且**截断**。
-        const score = u => {
-            const base = u.split('/').pop().toLowerCase();
-            for (let i = 0; i < PAD_NAME_HINTS.length; i++) {
-                if (base.indexOf(PAD_NAME_HINTS[i].toLowerCase()) >= 0) return i;
-            }
-            return PAD_NAME_HINTS.length;
-        };
-        all.sort((a, b) => score(a) - score(b));
-        return all.slice(0, MAX_CANDIDATES);
-    };
-    /**
-     * 取模块的 store（`m.d()`）。
-     *
-     * 命中策略（三级，越靠后代价越低）：
-     *  1. 先只试**已记住的模块**（上次扫描确认「store 上有 pad 槽位」的那个）——
-     *     重试时只 import 1 个，不再全量扫描；
-     *  2. 没记住才做**受限扫描**（[candidateUrls] 已排序+截断），并记下
-     *     「store 上有 pad 键」的模块 URL；
-     *  3. 已扫过就置 `scanDone`，后续 attempt 不再重复扫描。
-     *
-     * ## ★★ 2026-10-16：画板是**懒创建**的，必须每次重查缓存模块
-     *
-     * `useRecognizeBoard` 里的 `pad` 是 `ref()`，只有组件把它挂到 canvas 上
-     * （`initWritingPad(canvas)`）之后才有值。首次提交时它常常还是 null。
-     * 所以「记住模块 URL」后，**每次重试都要重新 import 那一个模块并重查 pad**，
-     * 不能因为「扫过一次」就放弃。
-     */
-    const tryImportRoute = async () => {
-        // 1) 只试记住的那个模块（重试时只 import 1 个，不再全量扫描）
-        if (PAD_CACHE.moduleUrl) {
-            try {
-                const m = await System.import(PAD_CACHE.moduleUrl);
-                const pad = padFrom(m, 'cache:' + PAD_CACHE.moduleUrl.split('/').pop());
-                if (pad) return pad;
-            } catch (e) {}
-            status.cacheMiss = true;
-            // ★ 缓存模块里还没挂上画板（懒创建）→ 本轮直接返回，等下一次重试再来。
-            //   不要再回退到全量扫描，否则就回到「import 洪水 → reload」的死循环。
-            status.padLazy = true;
-            return null;
-        }
-        // 2) 已扫过且没结果 —— 不再重复扫描（避免 Promise 洪水打爆页面）
-        if (PAD_CACHE.scanDone) { status.scanSkipped = true; return null; }
-
-        // 3) 受限扫描（每个页面生命周期只做一次，且候选已按名排序+截断）
-        const urls = candidateUrls();
-        status.candidates = urls.length;
-        // 跨刷新护栏计数：真正要 import 一批候选时才算一次「扫描」
-        status.scanCount = guardHit();
-        PAD_CACHE.scanDone = true;
-        for (const u of urls) {
-            let m = null;
-            try { m = await System.import(u); } catch (e) { continue; }
-            const pad = padFrom(m, 'import:' + u.split('/').pop());
-            if (pad) { PAD_CACHE.moduleUrl = u; return pad; }
-            // 记下「有 pad 槽位」的模块：画板可能稍后才填进这个 ref，重试时优先它。
-            for (const store of storesOf(m)) {
-                if ('pad' in store) { PAD_CACHE.moduleUrl = u; break; }
-            }
-        }
-        return null;
-    };
-    // ---------- 路线 B（兜底）：遍历 Vue 组件树 / 全局 ----------
-    let hitSeen = null;
-    const scanInstance = (inst, depth) => {
-        if (!inst || hitSeen || depth > 60) return;
-        const st = inst.setupState || {};
-        const p1 = unref(st.pad);
-        if (isPad(p1)) { hitSeen = p1; return; }
-        const ctx = inst.ctx || {};
-        const p2 = unref(ctx.pad);
-        if (isPad(p2)) { hitSeen = p2; return; }
-        const kids = [];
-        const walk = v => {
-            if (!v) return;
-            if (v.component) kids.push(v.component);
-            if (Array.isArray(v.children)) v.children.forEach(walk);
-            if (v.suspense && v.suspense.activeBranch) walk(v.suspense.activeBranch);
-        };
-        walk(inst.subTree);
-        for (const k of kids) { scanInstance(k, depth + 1); if (hitSeen) return; }
-    };
-    const scanDom = () => {
-        const els = document.querySelectorAll('*');
-        const cap = Math.min(els.length, 6000);
-        for (let i = 0; i < cap && !hitSeen; i++) {
-            const inst = els[i].__vueParentComponent || (els[i].__vnode && els[i].__vnode.component) || null;
-            let cur = inst, d = 0;
-            while (cur && d < 40 && !hitSeen) { scanInstance(cur, d); cur = cur.parent; d++; }
-        }
-    };
-    const scanVue = () => {
-        scanDom();
-        if (hitSeen) return hitSeen;
-        const appEl = document.getElementById('app');
-        const app = appEl && appEl.__vue_app__;
-        if (app) {
-            let root = app._instance || (app._container && app._container._vnode && app._container._vnode.component);
-            scanInstance(root, 0);
-        }
-        if (hitSeen) return hitSeen;
-        const provides = (app && app._context && app._context.provides) || {};
-        for (const k of Object.keys(provides)) {
-            const p = unref(provides[k] && provides[k].pad);
-            if (isPad(p)) { hitSeen = p; return hitSeen; }
-        }
-        return hitSeen;
-    };
-
-    // ---------- 主流程：先 DOM 扫（同步、最快），再 import（异步） ----------
-    try {
-        const live = scanVue();
-        if (live) { status.via = 'vue-tree'; commit(live); return JSON.stringify(status); }
-    } catch (e) {
-        status.vueScanError = String(e && e.message ? e.message : e);
-    }
-    if (typeof System !== 'undefined' && typeof System.import === 'function') {
-        tryImportRoute().then(pad => {
-            if (pad) { commit(pad); return; }
-            status.status = 'failed';
-            status.error = 'no pad: import candidates=' + (status.candidates || 0) + ', vue-tree=miss';
-        }).catch(err => {
-            status.status = 'failed';
-            status.error = String(err && err.message ? err.message : err);
-        });
-    } else {
-        status.status = 'failed';
-        status.error = 'System.import unavailable and vue-tree miss';
-    }
-    return JSON.stringify(status);
-})();
-""".trimIndent()
-        webView.post {
-            if (!webView.isAttachedToWindow) return@post
-            webView.evaluateJavascript(script) { result ->
-                logI("SimianV2 笔画提交 $index/$total result: " + result)
-                handler.postDelayed({
-                    if (!webView.isAttachedToWindow) {
-                        onDone(false)
-                        return@postDelayed
-                    }
-                    webView.evaluateJavascript("JSON.stringify(window.__strokeSubmitStatus || { status: 'missing' })") { raw ->
-                        val final = (raw ?: "null")
-                        logI("SimianV2 笔画提交 $index/$total final: " + final)
-                        onDone(final.contains("submitted") || final.contains("dispatching-end-stroke"))
-                    }
-                }, 1500L)
-            }
-        }
-    }
 
     fun clickHappyAccept(webView: WebView, delay: Long = 3000L) =
         schedule(Task.HAPPY, webView, delay, "开心收下") { click(webView, "开心收下") }
@@ -714,11 +330,15 @@ internal object SimianV2PkAutomation {
      */
     private val MAX_TOTAL_ATTEMPTS = 20
 
-    /**
-     * 秒结算的首次等待 —— 让页面自己的 store 建起来。
+/** 秒结算的首次等待 —— 让页面自己的 store 建起来。
      *
      * 不能是 0：进页瞬间 `useRecognizeBoard` 的模块可能还没被 `System.import`，
      * 连 `window.__aa_padCache` 都是空的。600ms 是「等页面起来但还不浪费一秒」的折中。
      */
     private val FIRST_INSTANT_DELAY_MS = 600L
+
+    /** 在主线程延迟执行（供外部模块调用，避免各自 new Handler）。 */
+    fun postDelayedToMain(delayMs: Long, block: () -> Unit) {
+        handler.postDelayed({ runCatching { block() } }, delayMs.coerceAtLeast(0L))
+    }
 }

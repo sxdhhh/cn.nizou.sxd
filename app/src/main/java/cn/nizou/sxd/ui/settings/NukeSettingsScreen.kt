@@ -43,7 +43,7 @@ fun NukeSettingsScreen(onBack: () -> Unit) {
             } }
             item { NukeSettingGroup("关于") {
                 NukePreferenceRow("版本", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-                NukePreferenceRow("Github", "github.com/sxd91/nizou", onClick = { context.openGithub() })
+                NukePreferenceRow("LocalHub", "sxd91.kdns.fr/sxd/cn.nizou.sxd", onClick = { context.openGithub() })
             } }
         }
     }

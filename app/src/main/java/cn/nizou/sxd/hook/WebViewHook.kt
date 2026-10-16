@@ -93,24 +93,30 @@ class WebViewHook(
      * 474KB 的脚本）；模块侧用 [erudaInjectedOnce] 记录**已注入过的 WebView 代际**，
      * 只在真正换页（新 document）时才重新注入。
      *
-     * 注入失败全部静默（日志留痕），绝不影响页面本身。
-     */
+         * 注入失败全部静默（日志留痕），绝不影响页面本身。
+         */
     private fun injectEruda(webView: View) {
         webView.post {
             // ★ 用**反射**调 evaluateJavascript，不要 `as android.webkit.WebView`：
             // 宿主用的是腾讯 X5（`com.tencent.smtt.sdk.WebView`，见 APK 里的 app_tbs_64），
             // 它不是 `android.webkit.WebView` 的子类 → 直接强转会 ClassCastException，
             // 而被外层 runCatching 吞掉 → 「日志说 injected、页面毫无反应」。
+            logI("eruda: injectEruda 进入 post（线程=${Thread.currentThread().name}）")
             val eval = findEvaluateJavascript(webView)
             if (eval == null) {
-                logI("injectEruda: evaluateJavascript not found on ${webView.javaClass.name}")
+                logI("eruda: ✗ evaluateJavascript not found on ${webView.javaClass.name}")
                 return@post
             }
-            logI("injectEruda: 开始注入 eruda.js（${erudaJs.length} chars）")
+            val js = erudaJs
+            logI("eruda: 开始注入 eruda.js（${js.length} chars）via ${eval.declaringClass.name}")
             runCatching {
-                eval.invoke(webView, erudaJs, makeValueCallback(eval) { })
-            }.onFailure { logI("injectEruda script failed: ${it.message}") }
-            // 脚本注入是异步的：稍后再调 init 并回报结果；失败自动重试。
+                eval.invoke(webView, js, makeValueCallback(eval) { r ->
+                    logI("eruda: eruda.js 注入回调 = ${(r ?: "").take(60)}")
+                })
+            }.onFailure {
+                logI("eruda: ✗ eruda.js 注入失败 ${it.javaClass.simpleName}: ${it.message}")
+            }
+            // 注入完成后调 init()（带重试）。
             initErudaWithRetry(eval, webView, 1)
         }
     }
@@ -129,36 +135,46 @@ class WebViewHook(
      * 注入失败一律静默（只在日志留痕），绝不影响页面本身。
      */
     private fun injectErudaAllPages(webView: View) {
+        // ★★ 2026-10-16：**每一步都留痕**。
+        //
+        // 2.0.9 的教训：这里所有失败都被 `runCatching` 吞掉（连 `onFailure` 都没有），
+        // 真机日志里「eruda: 页面加载 → 尝试注入」之后**一条都没有** ——
+        // 既不能判断注入成功，也不能判断失败在哪一步。
+        // 现在：拿不到 eval / 探活失败 / 注入失败，全部打日志。
+        logI("eruda: 全站注入开始（${webView.javaClass.name}）")
         val eval = findEvaluateJavascript(webView) ?: run {
-            logI("eruda: evaluateJavascript 不可用（${webView.javaClass.name}）")
+            logI("eruda: ✗ evaluateJavascript 不可用（${webView.javaClass.name}）")
             return
         }
+        logI("eruda: evaluateJavascript 就绪 → ${eval.declaringClass.name}")
         val url: String? = runCatching {
             webView.javaClass.getMethod("getUrl").invoke(webView) as? String
         }.getOrNull()
+        logI("eruda: 当前页面 url=${url?.take(100) ?: "?"}")
         runCatching {
             eval.invoke(
                 webView,
                 "String(!!(window.eruda && window.eruda._isInit))",
                 makeValueCallback(eval) { r ->
                     val init = (r ?: "").replace("\"", "").trim()
+                    logI("eruda: 探活返回 '$init'（init=${init == "true"}）")
                     when {
                         init == "true" -> {
-                            // 已有面板：只确保玻璃皮肤在场（幂等，代价极低）
+                            logI("eruda: 已有面板，仅补玻璃皮肤")
                             runCatching { eval.invoke(webView, ERUDA_GLASS_JS, makeValueCallback(eval) { }) }
                         }
                         url != null && url == erudaLastUrl -> {
-                            // 同一次导航的重复回调：首次注入还在进行中，不再重复
+                            logI("eruda: 同一次导航的重复回调，跳过")
                         }
                         else -> {
                             erudaLastUrl = url
-                            logI("eruda: 全站注入触发（probe=$init url=${url?.take(90) ?: "?"}）")
+                            logI("eruda: 触发注入（url=${url?.take(90) ?: "?"}）")
                             injectEruda(webView)
                         }
                     }
                 }
             )
-        }.onFailure { logI("eruda: 全站注入失败 ${it.message}") }
+        }.onFailure { logI("eruda: ✗ 探活调用失败 ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     /** 上一次已触发过 eruda 注入的页面 URL（同一次导航会被回调多次）。 */
@@ -482,15 +498,26 @@ class WebViewHook(
 
                 // ★★ 2026-10-16：H5 调试控制台 —— **所有页面**都注入（用户诉求）。
                 //
-                // 旧实现只在 PK 答题页注入 → 练习页/结算页/活动页都没有控制台。
-                // 现在放在 loadUrl 的第一分支：任何真实页面加载（非 javascript:/data:）
-                // 都先尝试注入一次；页面自己用 window.__aa_eruda_loaded 去重，
-                // 模块侧只在开关打开时动手，失败静默。
+                // ⚠️ 真机踩坑（2.0.9→2.0.10）：这里曾经写成
+                //     `webViewField?.get(chain.thisObject)`
+                //   但 **`webViewField` 是 `SimpleWebAppFireworkActivity` 的字段**，
+                //   而 `loadUrl` 的 `chain.thisObject` 是 **`BaseWebApp` 实例** ——
+                //   `Field.get` 遇到类型不匹配直接抛 `IllegalArgumentException`。
+                //
+                //   后果**双重**（真机日志双重印证）：
+                //    ① `injectErudaAllPages` 从未被调用 → 「eruda: 页面加载 → 尝试注入」
+                //       之后一条日志都没有（异常把整段吞了）；
+                //    ② 异常**中断了整个 loadUrl 拦截块** → 后面设置 `pkPageLoaded` 的
+                //       代码从未执行 → `PK exercise page loaded` **0 条**，
+                //       连带「自动提交画笔」的注入链路（`jsLoadComplete` 判定）一起静默失效。
+                //
+                //   正解：`loadUrl` 是 `BaseWebApp` 自己的方法，`chain.thisObject` **就是**
+                //   那个 WebView 对象（onCreate 里也是把同一个字段 `as View` 存进 webViewRef 的）。
                 !str.startsWith("data:") -> {
                     if (PK.h5DebugConsole) {
                         logI("eruda: 页面加载 → 尝试注入（${str.take(90)}）")
-                        webViewField?.get(chain.thisObject)
-                            ?.let { injectErudaAllPages(it as View) }
+                        runCatching { injectErudaAllPages(chain.thisObject as View) }
+                            .onFailure { logI("eruda: ✗ 注入入口异常 ${it.javaClass.simpleName}: ${it.message}") }
                     }
                 }
             }

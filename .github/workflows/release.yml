@@ -338,6 +338,7 @@ jobs:
       - name: Sync mirror + release
         env:
           LSPOSED_PAT: ${{ secrets.LSPOSED_PAT }}
+          LH_TOKEN: ${{ secrets.LH_TOKEN }}
           VC: ${{ needs.build_signed.outputs.versionCode }}
           VN: ${{ needs.build_signed.outputs.versionName }}
         run: |
@@ -345,9 +346,32 @@ jobs:
           # 用构建时的 commit（bump-version 可能与本 job 并行，checkout 的 HEAD 可能已被推进）
           SHORT="${{ needs.build_signed.outputs.commitSha }}"
           TAG="${VC}-${VN}-${SHORT}"
+
+          # ── ★★ 2026-10-16：主仓库已从 GitHub 迁到自建 LocalHub ──────────────
+          #
+          # 仓库地址：https://sxd91.kdns.fr/sxd/cn.nizou.sxd
+          #
+          # ⚠️ LocalHub 是多机**分片**集群：域名入口（A 机）只做集群入口 +
+          #    本地 cache，**权威分片在 B 机**（18.118.4.253）。推域名不会写透分片，
+          #    表现为「push 报成功但远端 ref 不变」。所以这里**直推分片节点**。
+          if [ -n "${LH_TOKEN:-}" ]; then
+            git remote remove lh 2>/dev/null || true
+            git remote add lh "http://18.118.4.253/sxd/cn.nizou.sxd.git"
+            GIT_ASKPASS=/root/.lh-askpass.sh GIT_TERMINAL_PROMPT=0 \
+              LH_TOKEN="$LH_TOKEN" git push lh main --force-with-lease || \
+              echo "::warning::LocalHub 分片推送失败（网络/令牌），不影响 LSPosed 镜像"
+            git tag "$TAG" 2>/dev/null || true
+            GIT_ASKPASS=/root/.lh-askpass.sh GIT_TERMINAL_PROMPT=0 \
+              LH_TOKEN="$LH_TOKEN" git push lh "$TAG" || true
+            echo "LocalHub synced: tag $TAG"
+          else
+            echo "::warning::LH_TOKEN 未配置，跳过 LocalHub 同步。"
+            echo "::warning::手动步骤：git push lhpush main（lhpush = http://18.118.4.253/sxd/cn.nizou.sxd.git）"
+          fi
+
+          # ── LSPosed 官方模块仓库（上游 mirror，与 GitHub 无关，保留）──────────
           if [ -z "$LSPOSED_PAT" ]; then
-            echo "::warning::LSPOSED_PAT 未配置，跳过自动同步。"
-            echo "::warning::手动步骤（参考 skill 05-skill.md 发布流程）：git push mirror main && git tag $TAG && git push mirror $TAG && gh release create $TAG --repo Xposed-Modules-Repo/cn.nizou.sxd --title \"老挂戏老叟 $VN\" lsposed_assets/*.apk"
+            echo "::warning::LSPOSED_PAT 未配置，跳过 LSPosed 镜像同步。"
             exit 0
           fi
           export GH_TOKEN="$LSPOSED_PAT"

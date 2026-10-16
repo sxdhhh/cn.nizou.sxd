@@ -93,7 +93,7 @@
     <PreferenceCategory android:title="关于">
         <Preference
             android:key="@string/key_github"
-            android:title="Github" />
+            android:title="LocalHub" />
         <Preference
             android:key="@string/key_version"
             android:title="版本" />

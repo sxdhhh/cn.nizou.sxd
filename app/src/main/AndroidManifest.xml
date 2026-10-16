@@ -1,9 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- 用户头像下载（模块本体独立进程） -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+      ★★ 2026-10-16：minSdk 降到 28（Android 9）后，需显式放行三个 miuix 库。
 
+      miuix-blur / miuix-nav / miuix-shader 的 AAR manifest 都写死
+      `android:minSdkVersion="33"`（已解开 AAR 核对：0.9.4 与 0.9.4-rc01 相同）。
+      不加 overrideLibrary，manifest merger 会以
+      「uses-sdk:minSdkVersion 28 cannot be smaller than version 33 declared in library」
+      直接失败。
+
+      放行是**安全的**：这三个库只在 API ≥ 33 的代码路径被调用 ——
+      运行时由 ThemeSettings.effectiveBottomBarMode 把 API < 33 的
+      LiquidGlass / Blur 一律降级为 None（纯色），不会触及其 RenderEffect / 硬件模糊路径。
+    -->
+    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.nav,top.yukonga.miuix.kmp.shader" />
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />

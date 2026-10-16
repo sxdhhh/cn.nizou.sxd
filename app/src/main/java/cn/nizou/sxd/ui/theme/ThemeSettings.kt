@@ -98,6 +98,17 @@ object ThemeSettings {
     /**
      * 底栏效果模式（默认液态玻璃）。LiquidGlass 的全屏 backdrop 捕获 + blur 渲染开销大，
      * 设备卡顿可降级 Blur（毛玻璃）或 None（纯色）。
+     *
+     * ## ★★ 2026-10-16：低版本自动降级
+     *
+     * 模块 minSdk 已降到 28（Android 9）。但 `miuix-blur` 的模糊依赖
+     * `RenderEffect` / 硬件 backdrop，**Android 13（API 33）才有**。
+     * 所以在 API < 33 的设备上，这里读到的值会被 [FloatingBottomBarMode.clampToDevice]
+     * 夹成 `None`（纯色）—— 用户设置本身**不改写**（换到高版本设备仍生效），
+     * 只是运行时用 [effectiveBottomBarMode] 取值。
+     *
+     * 渲染侧（[cn.nizou.sxd.ui.content.FloatingBottomBar]）拿到的就是夹过的值，
+     * 因此低版本上永远不会调用 miuix 的 `drawBackdrop` / `layerBackdrop`。
      */
     var bottomBarMode by mutableStateOf(
         runCatching {
@@ -107,6 +118,19 @@ object ThemeSettings {
         }.getOrDefault(FloatingBottomBarMode.LiquidGlass)
     )
         private set
+
+    /**
+     * **实际用于渲染**的底栏模式 —— 已按设备 API 夹到能力范围内。
+     *
+     * 与 [bottomBarMode]（用户设置原值）的区别：低版本设备上用户可能设了 LiquidGlass，
+     * 但 API < 33 只能用纯色。UI 应读这个值；设置页读 [bottomBarMode] 以保留用户选择。
+     */
+    val effectiveBottomBarMode: FloatingBottomBarMode
+        get() = FloatingBottomBarMode.clampToDevice(bottomBarMode)
+
+    /** 设备是否支持玻璃效果（API ≥ 33）。设置页用它决定是否提示「本机不支持」。 */
+    val bottomBarGlassSupported: Boolean
+        get() = android.os.Build.VERSION.SDK_INT >= 33
 
     /** 当前 palette style 不支持 2025 规范时，规格被强制回落到 2021。 */
     val effectiveColorSpec: AppColorSpec

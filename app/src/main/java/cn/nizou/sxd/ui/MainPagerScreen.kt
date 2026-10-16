@@ -80,6 +80,7 @@ import com.composables.icons.materialsymbols.outlinedfilled.Settings
 import com.composables.icons.materialsymbols.outlinedfilled.Tune
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import cn.nizou.sxd.ui.content.FloatingBottomBarMode
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
@@ -239,15 +240,25 @@ private fun MainPager(
     onBackAtRoot: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    // ★★ 2026-10-16：低版本（API < 33）不注册 backdrop，也不走 LiquidGlass 渲染。
+    //
+    // `rememberLayerBackdrop()` / `.layerBackdrop()` 来自 miuix-blur，
+    // 其实现依赖 Android 13 才有的 RenderEffect / 硬件 backdrop 捕获。
+    // API 28~32 上必须完全绕开，否则会抛异常或整块内容画不出来。
+    //
+    // 判定看 ThemeSettings.effectiveBottomBarMode（已按 SDK_INT 夹过），
+    // 用户在设置页选了什么不影响这里的降级。
+    val effectiveBarMode = ThemeSettings.effectiveBottomBarMode
+    val glassEnabled = effectiveBarMode != FloatingBottomBarMode.None
     val backdrop = rememberLayerBackdrop()
     val barBottomPadding = 12.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
     Box(Modifier.fillMaxSize()) {
         // 内容层捕获 backdrop，供底部悬浮底栏做 LiquidGlass 反射/模糊。
+        // 低版本（glassEnabled=false）只加 fillMaxSize，不挂 layerBackdrop。
         Box(
             Modifier
                 .fillMaxSize()
-                .layerBackdrop(backdrop),
+                .then(if (glassEnabled) Modifier.layerBackdrop(backdrop) else Modifier),
         ) {
             HorizontalPager(
                 state = pagerState,
@@ -270,8 +281,9 @@ private fun MainPager(
             selectedIndex = { pagerState.targetPage },
             onSelected = { scope.launch { pagerState.animateScrollToPage(it) } },
             backdrop = backdrop,
-            // 底栏效果模式（设置页「界面」组可切；卡顿可降级 Blur/None）+ 陀螺仪光效开关（默认关）
-            mode = ThemeSettings.bottomBarMode,
+            // 底栏效果模式：**用 effective 值**（已按 API 夹过 —— API<33 强制 None 纯色，
+            // 见 ThemeSettings.effectiveBottomBarMode）+ 陀螺仪光效开关（默认关）
+            mode = ThemeSettings.effectiveBottomBarMode,
             dynamicGravityHighlight = ThemeSettings.gravityHighlight,
             colors = FloatingBottomBarDefaults.colors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -332,8 +344,8 @@ private fun HomeTab(
         item {
             SegmentedColumn(title = "了解更多") {
                 BaseWidget(
-                    title = "Github",
-                    description = "github.com/sxd91/nizou",
+                    title = "LocalHub 仓库",
+                    description = "sxd91.kdns.fr/sxd/cn.nizou.sxd",
                     icon = MaterialSymbols.Outlined.Open_in_new,
                     onClick = { context.openGithub() },
                 )

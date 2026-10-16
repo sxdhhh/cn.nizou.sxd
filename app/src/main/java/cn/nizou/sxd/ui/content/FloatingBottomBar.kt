@@ -130,7 +130,32 @@ object FloatingBottomBarDefaults {
 enum class FloatingBottomBarMode {
     LiquidGlass,
     Blur,
-    None
+    None;
+
+    companion object {
+        /**
+         * ★★ 2026-10-16：**当前设备真正支持的最高效果**。
+         *
+         * `miuix-blur` 的模糊走 `RenderEffect` / 硬件 backdrop（Android 13 / API 33 才提供），
+         * 在 API 28~32 上调用会抛异常或画不出东西。所以模块的 minSdk 虽然降到了 28，
+         * 底栏效果必须**按 API 自动降级**：
+         *
+         * | 系统 | 可用效果 |
+         * |---|---|
+         * | Android 13+ (API 33+) | LiquidGlass / Blur / None（全部） |
+         * | Android 9~12 (API 28~32) | 仅 None（纯色） |
+         *
+         * 判定只用 SDK_INT，不依赖任何库调用 —— 低版本上永远不会触到 miuix 的模糊路径。
+         */
+        val maxSupported: FloatingBottomBarMode
+            get() = if (android.os.Build.VERSION.SDK_INT >= 33) LiquidGlass else None
+
+        /** 把用户设置夹到设备能力范围内。 */
+        fun clampToDevice(mode: FloatingBottomBarMode): FloatingBottomBarMode =
+            if (mode == None) None
+            else if (android.os.Build.VERSION.SDK_INT >= 33) mode
+            else None
+    }
 }
 
 private val iosIndicatorSpecular: Highlight = Highlight(

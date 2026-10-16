@@ -83,8 +83,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                     description = BuildConfig.BUILD_TIMESTAMP.takeIf { it > 0 }?.let { formatBuildTime(it) } ?: "—",
                 )
                 BaseWidget(
-                    title = "Github",
-                    description = "github.com/sxd91/nizou",
+                    title = "LocalHub 仓库",
+                    description = "sxd91.kdns.fr/sxd/cn.nizou.sxd",
                     onClick = { context.openGithub() },
                 )
             }
@@ -188,7 +188,15 @@ private fun ThemeSection() {
         DropDownMenuWidget(
             icon = MaterialSymbols.Outlined.Style,
             title = "底栏效果",
-            description = "液态玻璃渲染开销大，设备卡顿可降级",
+            description = if (ThemeSettings.bottomBarGlassSupported) {
+                "液态玻璃渲染开销大，设备卡顿可降级"
+            } else {
+                // ★★ 2026-10-16：低版本（Android 9~12 / API 28~32）没有 RenderEffect，
+                // miuix-blur 的模糊路径不可用 → 自动降级为纯色。这里如实告知，
+                // 避免用户切了没反应以为坏了。设置值仍会保存（换高版本设备即生效）。
+                "本机 Android ${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）" +
+                    "不支持玻璃模糊，已自动降级为纯色（Android 13+ 才支持）"
+            },
             value = ThemeSettings.bottomBarMode,
             options = FloatingBottomBarMode.entries.map {
                 DropdownOption(it, bottomBarModeLabels.getValue(it))

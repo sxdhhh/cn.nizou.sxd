@@ -104,4 +104,62 @@ object PageUrl {
         return s.contains("leo-web-oral-pk") || s.contains("leo-web-math-exercise") ||
             s.contains("animation-oral") || s.contains("motivation-honor-roll")
     }
+
+    /**
+     * 取 URL 的 query 参数（大小写敏感，与原样一致）。
+     *
+     * ## ★★ 2026-10-16 为什么必须从 URL 取参（自研发包的关键一环）
+     *
+     * 真机 URL 实证：
+     *
+     * ```
+     * PK 答题页:  .../leo-web-oral-pk/exercise.html?pointId=69&isFromInvite=undefined&...
+     * 练习页:     .../leo-web-math-exercise/animation-oral.html?ruleType=0&keypointId=237001&...
+     * ```
+     *
+     * 而原先用来拿 pointId 的 [cn.nizou.sxd.hook.PkNativeSession] 依赖**宿主 match 请求**，
+     * 但真机抓包证明 **H5 的 PK 请求不经过宿主 okhttp（0 条）** →
+     * `PkNativeSession.currentPointId` 恒为 null → 自研发包「拿不到 pointId」直接跳过。
+     *
+     * ⇒ **页面 URL 是启动发包时唯一可靠的参数来源**（进页时就已经带着了）。
+     *
+     * @return 参数值（已 URL 解码）；不存在返回 null
+     */
+    fun queryParam(url: String, name: String): String? {
+        val q = url.substringAfter('?', "").substringBefore('#')
+        if (q.isBlank()) return null
+        for (pair in q.split('&')) {
+            val i = pair.indexOf('=')
+            if (i <= 0) continue
+            if (pair.substring(0, i) == name) {
+                return runCatching {
+                    java.net.URLDecoder.decode(pair.substring(i + 1), "UTF-8")
+                }.getOrElse { pair.substring(i + 1) }
+            }
+        }
+        return null
+    }
+
+    /**
+     * PK 答题页的知识点 ID（`pointId`）。
+     *
+     * 3.94–3.13x 的 `exercise.html` 与 3.140+ 的 `pk.html#/exercise` 都带这个参数。
+     */
+    fun pkPointId(url: String): String? =
+        queryParam(url, "pointId")?.takeIf { it.isNotBlank() && it != "undefined" && it != "null" }
+
+    /**
+     * 练习页的知识点 ID。
+     *
+     * 3.141.1 的练习页 `animation-oral.html` 用的是 **`keypointId`**
+     * （注意拼写：key**point**Id，不是 keyPointId）；
+     * 少数入口用 `pointId`，所以两个都试。
+     */
+    fun practiceKeypointId(url: String): String? =
+        (queryParam(url, "keypointId") ?: queryParam(url, "keyPointId") ?: queryParam(url, "pointId"))
+            ?.takeIf { it.isNotBlank() && it != "undefined" && it != "null" }
+
+    /** 练习页的 ruleType（0=复习 / 1=… ），供日志与提交体对齐。 */
+    fun ruleType(url: String): Int? =
+        queryParam(url, "ruleType")?.toIntOrNull()
 }
