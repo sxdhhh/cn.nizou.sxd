@@ -44,6 +44,17 @@ class RetrofitHook(
         java.util.IdentityHashMap<Any, Boolean>()
     )
 
+    /** 用户资料主动拉取：是否已成功（成功后本进程不再重复）。 */
+    private val profileFetched = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 尝试次数计数。 */
+    private val profileFetchAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 上次尝试时间（限流用）。 */
+    @Volatile private var lastProfileFetchAt = 0L
+    /** 两次尝试最小间隔。 */
+    private val FETCH_MIN_INTERVAL_MS = 15_000L
+    /** 每进程最多尝试几次。 */
+    private val MAX_FETCH_ATTEMPTS = 6
+
     private fun addInterceptor(retrofit: Any) {
         if (!patchedRetrofits.add(retrofit)) return
         logI("addInterceptor")
@@ -74,7 +85,7 @@ class RetrofitHook(
     }
 
     /**
-     * 沿 Call.Factory 装饰器链（如 aq.g 包装 okhttp3.OkHttpClient）向下解包，返回真正的
+     * 沿着 Call.Factory 装饰器链（如 aq.g 包装 okhttp3.OkHttpClient）向下解包，返回真正的
      * okhttp3.OkHttpClient；找不到返回 null。只要目标类 / Call.Factory 接口名匹配即跟随。
      */
     private fun unwrapToOkHttpClient(start: Any?, clientClass: Class<*>): Any? {
@@ -94,6 +105,47 @@ class RetrofitHook(
             obj = next
         }
         return obj
+    }
+
+    /**
+     * 主动拉取用户资料（带限流）。
+     *
+     * ## 为什么要限流
+     *
+     * 本方法挂在**每个 okhttp 响应**后，而宿主一开机就有几十个请求。
+     * 无限流会导致：
+     *  - 每次响应都发 3 个 HTTP 请求 → 网络与线程雪崩；
+     *  - 可能触发服务端风控。
+     *
+     * 所以三重约束：
+     *  1. **只在已有 cookie 时**（没登录态去了也是 401）；
+     *  2. **每进程最多 [MAX_FETCH_ATTEMPTS] 次**（成功一次后不再重复）；
+     *  3. **两次之间至少 [FETCH_MIN_INTERVAL_MS]**。
+     *
+     * 且整体丢到**后台线程** —— 绝不能在 okhttp 拦截器线程里直接发网络请求
+     * （那会串行阻塞宿主自己的请求）。
+     */
+    private fun maybeFetchUserProfile() {
+        if (UserInfoStore.cookie.isBlank()) return
+        if (profileFetched.get()) return
+        val now = System.currentTimeMillis()
+        if (now - lastProfileFetchAt < FETCH_MIN_INTERVAL_MS) return
+        lastProfileFetchAt = now
+        val n = profileFetchAttempts.incrementAndGet()
+        if (n > MAX_FETCH_ATTEMPTS) return
+        val single = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "AutoOral-UserProfile").apply { isDaemon = true }
+        }
+        single.execute {
+            runCatching {
+                val r = cn.nizou.sxd.util.UserProfileFetcher.fetchAll()
+                logI("UserProfileFetcher #$n: $r")
+                // 拿到「当前用户」就算成功，不再重试（子账号可能因设备链缺失拿不到，
+                // 但那是另一条链路的问题，不该反复打网络）。
+                if (r.contains("current=ok")) profileFetched.set(true)
+            }.onFailure { logI("UserProfileFetcher #$n failed: ${it.message}") }
+            runCatching { single.shutdown() }
+        }
     }
 
     override fun invoke(proxy: Any?, method: Method, args: Array<out Any>?): Any? {
@@ -186,13 +238,22 @@ class RetrofitHook(
                     val text = XposedHelpers.callMethod(body, "string") as? String
                     UserInfoStore.updateFromJson(text)
                 }
-                // 6) 推荐知识点自动记录（真自定义分数默认值）：App 首页自动请求
-                // GET /leo-math/android/recommend/keypoint，返回第一个推荐知识点 keypointId + 每局题数
-                if (fullPath.contains("/leo-math/android/recommend/keypoint")) {
-                    val body = XposedHelpers.callMethod(response, "peekBody", 1024L * 1024L)
-                    val text = XposedHelpers.callMethod(body, "string") as? String
-                    captureRecommendKeypoint(text)
-                }
+                // ★★ 2026-10-16：拿到会话 cookie 后，**主动**去拉一次用户资料。
+                //
+                // 逆向自老挂（cn.apixiaoyuan.app）同款逻辑：不靠嗅探，直接拿
+                // 模块抓到的 cookie 打官方接口（见 UserProfileFetcher）。
+                // 被动嗅探会被残缺响应覆盖（真机日志同一秒三次写入，最后一条 uid 为空），
+                // 主动拉取拿到的才是权威值。
+                //
+                // 三重限流：① 只在有 cookie 时；② 每进程最多 N 次；③ 两次之间最小间隔。
+                maybeFetchUserProfile()
+            }
+            // 6) 推荐知识点自动记录（真自定义分数默认值）：App 首页自动请求
+            // GET /leo-math/android/recommend/keypoint，返回第一个推荐知识点 keypointId + 每局题数
+            if (fullPath.contains("/leo-math/android/recommend/keypoint")) {
+                val body = XposedHelpers.callMethod(response, "peekBody", 1024L * 1024L)
+                val text = XposedHelpers.callMethod(body, "string") as? String
+                captureRecommendKeypoint(text)
             }
         }.onFailure {
             // 用户信息采集属可选功能，失败静默，不打扰正常请求
@@ -206,6 +267,10 @@ class RetrofitHook(
                 val body = XposedHelpers.callMethod(response, "peekBody", 4L * 1024L * 1024L)
                 val text = XposedHelpers.callMethod(body, "string") as? String
                 PkNativeSession.onMatchResponse(text)
+                // 战绩详情：有些版本 match 只给 id，对手信息在详情里
+                if (fullPath.endsWith("/math/pk/history/detail")) {
+                    PkNativeSession.onHistoryDetailResponse(text)
+                }
             }
         }.onFailure { error -> logI("AutoPK response parse skipped: " + error.message) }
 

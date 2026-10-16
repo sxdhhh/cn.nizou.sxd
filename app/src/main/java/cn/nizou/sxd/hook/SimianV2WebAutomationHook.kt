@@ -2,6 +2,7 @@ package cn.nizou.sxd.hook
 
 import android.webkit.WebView
 import cn.nizou.sxd.util.PageUrl
+import cn.nizou.sxd.util.PkInstantPrefs
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
 import cn.nizou.sxd.util.logI
 import io.github.libxposed.api.XposedInterface
@@ -60,7 +61,14 @@ class SimianV2WebAutomationHook(self: XposedInterface, classLoader: ClassLoader)
             // PK 答题页：3.94-3.13x 的 exercise.html / 3.140+ 的 pk.html / animation-oral.html
             PageUrl.isPkExercise(url) -> {
                 logI("SimianV2 route: PK exercise page -> $normalized")
-                if (SimianV2AutomationPrefs.effectiveAutoStroke) {
+                // ★★ 2026-10-16 秒结算：开关打开时，**不再依赖「自动提交笔画」开关**，
+                //    直接由秒结算链路接管（它会自己识别新对局 + 等画板 + 整包提交）。
+                if (PkInstantPrefs.enabled) {
+                    logI("SimianV2 route: 秒结算接管（matchSeq=${PkNativeSession.matchSeq} " +
+                        "opponent=${PkNativeSession.currentOpponent ?: "?"} " +
+                        "oppAvatar=${PkNativeSession.currentOpponentAvatar ?: "?"}）")
+                    SimianV2PkAutomation.scheduleStroke(webView, SimianV2AutomationPrefs.autoAnswerDelay)
+                } else if (SimianV2AutomationPrefs.effectiveAutoStroke) {
                     SimianV2PkAutomation.scheduleStroke(webView, SimianV2AutomationPrefs.autoAnswerDelay)
                 } else {
                     logI("SimianV2 route: auto-stroke disabled (autoAnswer=${SimianV2AutomationPrefs.autoAnswer}, linked=${SimianV2AutomationPrefs.linkedCustomAnswer})")

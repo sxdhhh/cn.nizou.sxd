@@ -27,6 +27,7 @@ import android.widget.TextView
 import cn.nizou.sxd.Classname
 import cn.nizou.sxd.api.OralApiService
 import cn.nizou.sxd.util.Practice
+import cn.nizou.sxd.util.PracticeAutoPrefs
 import cn.nizou.sxd.util.SettingsPrefs
 import cn.nizou.sxd.util.XposedHelpers
 import cn.nizou.sxd.util.logI
@@ -140,6 +141,9 @@ class PracticeHook(
         hookSimpleWebActivityCompanion()
     }
 
+    private fun practiceAutoEnabled(): Boolean =
+        Practice.autoPractice || PracticeAutoPrefs.autoStroke || PracticeAutoPrefs.alwaysTrue
+
     private fun hookQuickExercisePresenter(quickExerciseActivityClass: Class<*>) {
         // 新版(3.140+) 已移除 QuickExercisePresenter（自动答题重构），类不存在时跳过该功能。
         val quickExercisePresenterClass =
@@ -147,12 +151,23 @@ class PracticeHook(
                 ?: return logI("PracticeHook: QuickExercisePresenter not found in host, skip presenter hooks")
         val presenterWrapper = QuickExercisePresenterWrapper(quickExercisePresenterClass)
         val performNext = Runnable {
-            if (Practice.autoPractice) {
+            // ★★ 2026-10-16：三档触发条件（任一成立就自动作答）
+            //
+            //  ① Practice.autoPractice    —— 原有总开关（默认 true）
+            //  ② PracticeAutoPrefs.autoStroke  —— 新：「自动提交画笔」（用户要求，模块菜单可开）
+            //  ③ PracticeAutoPrefs.alwaysTrue  —— 新：「一切答案为正确答案」
+            //
+            // 后两个是**独立开关**：用户可能只想自动交画笔、不想改答案，
+            // 也可能只想让答案恒对、自己画。所以用 or（见 [practiceAutoEnabled]）。
+            if (practiceAutoEnabled()) {
                 with(presenterWrapper) {
                     presenter?.run {
                         startExercise()
+                        // getAnswers() 拿的是**题目自带**的正确答案（宿主自己给的），
+                        // 「一切答案为正确答案」= 直接用它，不做识别替换。
                         val answer = getAnswers()?.get(0).toString()
                         commitAnswer(answer)
+                        // 提交画笔：strokes 由 answer 的字符串生成（与老挂同款链路）
                         nextQuestion(true, answer.strokes.toList())
                     }
                 }
@@ -162,7 +177,7 @@ class PracticeHook(
         quickExercisePresenterClass.findMethodBySignature(emptyArray(), null, "N")
             ?.intercept("presenter_N") { chain ->
                 val r = chain.proceed()
-                if (Practice.autoPractice) {
+                if (practiceAutoEnabled()) {
                     mainHandler.post(performNext)
                 }
                 r
@@ -183,7 +198,7 @@ class PracticeHook(
             val r = chain.proceed()
             val thisObject = chain.thisObject
             presenterRef = WeakReference(thisObject)
-            if (!Practice.autoPractice) {
+            if (!practiceAutoEnabled()) {
                 return@intercept r
             }
             if (Practice.autoPracticeQuick) {

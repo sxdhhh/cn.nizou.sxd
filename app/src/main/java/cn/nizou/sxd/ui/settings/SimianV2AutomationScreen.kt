@@ -15,7 +15,9 @@ import cn.nizou.sxd.ui.components.M3ListScaffold
 import cn.nizou.sxd.ui.components.SegmentedColumn
 import cn.nizou.sxd.ui.components.SwitchWidget
 import cn.nizou.sxd.ui.components.TextFieldDialogWidget
+import cn.nizou.sxd.util.PkInstantPrefs
 import cn.nizou.sxd.util.PkNativePrefs
+import cn.nizou.sxd.util.PracticeAutoPrefs
 import cn.nizou.sxd.util.SettingsPrefs
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
 
@@ -33,6 +35,17 @@ fun SimianV2AutomationScreen(onBack: () -> Unit) {
     var continueMatch by remember { mutableStateOf(SettingsPrefs.readBoolean(SimianV2AutomationPrefs.CONTINUE, false)) }
     var continuePk by remember { mutableStateOf(SettingsPrefs.readBoolean(SimianV2AutomationPrefs.CONTINUE_PK, false)) }
     var nativeTracking by remember { mutableStateOf(SettingsPrefs.readBoolean(PkNativePrefs.ENABLED, true)) }
+    // 秒结算 + 自动接局（2026-10-16 新增）
+    var instantEnabled by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.ENABLED, false)) }
+    var instantInterval by remember { mutableStateOf(SettingsPrefs.readString(PkInstantPrefs.INTERVAL, "0")) }
+    var instantSkipReady by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.SKIP_READY, true)) }
+    var instantAutoNewMatch by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.AUTO_NEW_MATCH, true)) }
+    var instantWaitPad by remember { mutableStateOf(SettingsPrefs.readString(PkInstantPrefs.WAIT_PAD_MS, "12000")) }
+    var instantCaptureOpp by remember { mutableStateOf(SettingsPrefs.readBoolean(PkInstantPrefs.CAPTURE_OPPONENT, true)) }
+    // 练习页自动化（2026-10-16 新增）
+    var practiceAutoStroke by remember { mutableStateOf(SettingsPrefs.readBoolean(PracticeAutoPrefs.AUTO_STROKE, false)) }
+    var practiceAlwaysTrue by remember { mutableStateOf(SettingsPrefs.readBoolean(PracticeAutoPrefs.ALWAYS_TRUE, false)) }
+    var practiceInterval by remember { mutableStateOf(SettingsPrefs.readString(PracticeAutoPrefs.INTERVAL, "1500")) }
 
     M3ListScaffold(title = "SimianV2 自动化", navigationIcon = { M3BackButton(onClick = onBack) }) {
         item {
@@ -94,6 +107,69 @@ fun SimianV2AutomationScreen(onBack: () -> Unit) {
                         nativeTracking = value
                         SettingsPrefs.writeBoolean(PkNativePrefs.ENABLED, value)
                     },
+                )
+            }
+        }
+        item {
+            SegmentedColumn(title = "秒结算（一次交全包）") {
+                SwitchWidget(
+                    title = "启用秒结算",
+                    description = "自动识别新对局 → 等画板就绪 → 把整包答案一次交上去，直接进结算。" +
+                        "开启后「自动提交笔画」的按题滚动模式被取代。",
+                    checked = instantEnabled,
+                    onCheckedChange = { instantEnabled = it; SettingsPrefs.writeBoolean(PkInstantPrefs.ENABLED, it) },
+                )
+                SwitchWidget(
+                    title = "跳过开场动画",
+                    description = "不等 READY/GO 播完就进入可提交状态",
+                    checked = instantSkipReady,
+                    onCheckedChange = { instantSkipReady = it; SettingsPrefs.writeBoolean(PkInstantPrefs.SKIP_READY, it) },
+                )
+                SwitchWidget(
+                    title = "自动识别新对局",
+                    description = "match 响应出现新的 pkIdStr 即视为新一局，自动重新提交",
+                    checked = instantAutoNewMatch,
+                    onCheckedChange = { instantAutoNewMatch = it; SettingsPrefs.writeBoolean(PkInstantPrefs.AUTO_NEW_MATCH, it) },
+                )
+                SwitchWidget(
+                    title = "解析对手昵称与头像",
+                    description = "从 match / 战绩接口提取对手名字和头像，写进运行日志",
+                    checked = instantCaptureOpp,
+                    onCheckedChange = { instantCaptureOpp = it; SettingsPrefs.writeBoolean(PkInstantPrefs.CAPTURE_OPPONENT, it) },
+                )
+                TextFieldDialogWidget(
+                    title = "题与题间隔", value = instantInterval, placeholder = "单位毫秒，0 = 连发（默认 0）",
+                    enabled = instantEnabled,
+                    keyboardType = KeyboardType.Number, filter = { v -> v.filter(Char::isDigit) },
+                    onValueChange = { instantInterval = it; SettingsPrefs.writeString(PkInstantPrefs.INTERVAL, it) },
+                )
+                TextFieldDialogWidget(
+                    title = "等画板超时", value = instantWaitPad, placeholder = "单位毫秒，默认 12000",
+                    enabled = instantEnabled,
+                    keyboardType = KeyboardType.Number, filter = { v -> v.filter(Char::isDigit) },
+                    onValueChange = { instantWaitPad = it; SettingsPrefs.writeString(PkInstantPrefs.WAIT_PAD_MS, it) },
+                )
+            }
+        }
+        item {
+            SegmentedColumn(title = "练习页自动化") {
+                SwitchWidget(
+                    title = "自动提交画笔",
+                    description = "练习页自动调用 nextQuestion(true, 笔画)，逐题提交",
+                    checked = practiceAutoStroke,
+                    onCheckedChange = { practiceAutoStroke = it; SettingsPrefs.writeBoolean(PracticeAutoPrefs.AUTO_STROKE, it) },
+                )
+                SwitchWidget(
+                    title = "一切答案为正确答案",
+                    description = "用题目自带的正确答案作答，不做手写识别",
+                    checked = practiceAlwaysTrue,
+                    onCheckedChange = { practiceAlwaysTrue = it; SettingsPrefs.writeBoolean(PracticeAutoPrefs.ALWAYS_TRUE, it) },
+                )
+                TextFieldDialogWidget(
+                    title = "每题间隔", value = practiceInterval, placeholder = "单位毫秒，默认 1500",
+                    enabled = practiceAutoStroke || practiceAlwaysTrue,
+                    keyboardType = KeyboardType.Number, filter = { v -> v.filter(Char::isDigit) },
+                    onValueChange = { practiceInterval = it; SettingsPrefs.writeString(PracticeAutoPrefs.INTERVAL, it) },
                 )
             }
         }

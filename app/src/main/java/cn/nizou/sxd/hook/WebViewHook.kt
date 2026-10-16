@@ -106,41 +106,87 @@ class WebViewHook(
             runCatching {
                 eval.invoke(webView, erudaJs, makeValueCallback(eval) { })
             }.onFailure { logI("injectEruda script failed: ${it.message}") }
-
-            // 脚本注入是异步的：稍后再调 init 并回报结果。
-            webView.postDelayed({
-                // ★★ 2026-10-01 真 bug（上一版）：外层 `try{...}` **没有 return**，
-                //   内层 IIFE 的返回值被丢弃 → 整个表达式为 `undefined` →
-                //   回调拿到 `null`。于是日志里那句 `eruda init result: null` 是**假信号**：
-                //   它既不代表成功也不代表失败，只是「返回值丢了」。
-                //   现在把 IIFE 的结果显式 `return` 出来，并区分 4 种状态。
-                val initScript =
-                    "try{return (function(){" +
-                        "if(!window.eruda)return 'no-eruda';" +
-                        "if(!window.eruda._isInit){eruda.init({useShadowDom:false,defaultPanel:'console'});}" +
-                        "try{eruda.get('console').config.set('displayTimestamps',true);}catch(e){}" +
-                        "try{eruda.show();}catch(e){}" +
-                        "return 'ok';})()}catch(e){return 'error:'+(e&&e.message)}"
-                runCatching {
-                    // ★ 回调必须按方法签名动态构造（X5 用的是自己的 ValueCallback，
-                    //   不是系统 android.webkit.ValueCallback —— 真机已实测报错）。
-                    eval.invoke(webView, initScript, makeValueCallback(eval) { result ->
-                        logI("eruda init result: $result")
-                        if (result != null && result.contains("ok")) {
-                            // 注入后让页面自己回报一行（走宿主 console 通道，我们能看到）。
-                            // 老挂（cn.apixiaoyuan.app）就是这么确认「面板真的挂上了」的。
-                            runCatching {
-                                eval.invoke(
-                                    webView,
-                                    "try{console.log('[老挂戏老叟] Eruda 已注入');}catch(e){}",
-                                    makeValueCallback(eval) { }
-                                )
-                            }
-                        }
-                    })
-                }.onFailure { logI("injectEruda init failed: ${it.message}") }
-            }, 800L)
+            // 脚本注入是异步的：稍后再调 init 并回报结果；失败自动重试。
+            initErudaWithRetry(eval, webView, 1)
         }
+    }
+
+    /**
+     * 注入后调用 `eruda.init()`，**带重试**。
+     *
+     * ## ★★ 2026-10-16 真因：`evaluateJavascript` 里**顶层 `return` 是语法错误**
+     *
+     * 旧脚本是：
+     *
+     * ```js
+     * try{return (function(){ … })()}catch(e){return 'error:'+…}
+     * ```
+     *
+     * `WebView.evaluateJavascript` 把脚本当**程序**执行（不是函数体）→
+     * 顶层 `return` 直接 `SyntaxError: Illegal return statement` →
+     * **整段脚本一句都没跑** → 回调拿到空串。
+     *
+     * 真机日志把这三点同时暴露出来，互相印证：
+     *
+     * ```
+     * injectEruda: 开始注入 eruda.js（474486 chars）   ← 脚本注入调用成功
+     * eruda init result: null                          ← init 段返回空（≠ 执行失败）
+     * eruda probe: _isInit="false"                     ← 但 window.eruda 存在！
+     * ```
+     *
+     * **probe 是关键反证**：它用的 `String(!!(window.eruda && window.eruda._isInit))`
+     * 没有 `return`，是合法表达式 → 乖乖返回 `"false"`。
+     * 所以「注入通道没问题、eruda 对象也在」，唯独 init 那段没执行。
+     *
+     * 修法：把 IIFE 提到**最外层** —— 内部 `return` 就属于函数体，完全合法。
+     *
+     * ## 为什么还要重试
+     *
+     * `eruda.js` 有 474KB，注入 + 解析耗时不一定在固定延迟内完成；
+     * 太早调用会拿到 `'no-eruda'`（对象还没挂上）。所以最多试 [ERUDA_MAX_ATTEMPTS] 次。
+     */
+    private fun initErudaWithRetry(eval: Method, webView: View, attempt: Int) {
+        webView.postDelayed({
+            if (!webView.isAttachedToWindow) {
+                logI("initEruda 放弃：WebView 已离开窗口")
+                return@postDelayed
+            }
+            // ★ IIFE 在最外层；内部 return 合法。
+            val script =
+                "(function(){try{" +
+                    "if(!window.eruda)return 'no-eruda';" +
+                    "if(!window.eruda._isInit){eruda.init({useShadowDom:false,defaultPanel:'console'});}" +
+                    "try{eruda.get('console').config.set('displayTimestamps',true);}catch(e){}" +
+                    "try{eruda.show();}catch(e){}" +
+                    "return 'ok';}catch(e){return 'error:'+(e&&e.message)}})()"
+            runCatching {
+                eval.invoke(webView, script, makeValueCallback(eval) { result ->
+                    // X5 回传的是 JSON 编码字符串（'"ok"'）→ 先剥引号再比。
+                    val plain = (result ?: "").replace("\"", "").trim()
+                    logI("eruda init result: $plain (attempt=$attempt)")
+                    when {
+                        plain == "ok" -> runCatching {
+                            eval.invoke(
+                                webView,
+                                "try{console.log('[老挂戏老叟] Eruda 已注入');}catch(e){}",
+                                makeValueCallback(eval) { }
+                            )
+                        }
+                        attempt < ERUDA_MAX_ATTEMPTS -> initErudaWithRetry(eval, webView, attempt + 1)
+                        else -> logI("eruda init 放弃：$plain")
+                    }
+                })
+            }.onFailure { logI("injectEruda init failed: ${it.message}") }
+        }, if (attempt <= 1) ERUDA_FIRST_DELAY_MS else ERUDA_RETRY_DELAY_MS)
+    }
+
+    private companion object {
+        /** eruda.js 有 474KB，首次等待给足。 */
+        const val ERUDA_FIRST_DELAY_MS = 1500L
+        /** 没挂上时重试间隔。 */
+        const val ERUDA_RETRY_DELAY_MS = 900L
+        /** 最多试几次。 */
+        const val ERUDA_MAX_ATTEMPTS = 4
     }
 
     /**

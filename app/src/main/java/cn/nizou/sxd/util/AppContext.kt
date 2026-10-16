@@ -3,6 +3,7 @@ package cn.nizou.sxd.util
 import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import java.io.File
 
 /**
  * 现代 libxposed 不注入 AndroidAppHelper，因此在宿主进程用反射取当前 Application。
@@ -54,16 +55,45 @@ fun currentApplication(): Application {
  * 原实现只有一条路：`currentApplication().applicationInfo.sourceDir`。
  * 在借壳（npatch）注入的进程里，`ActivityThread.currentApplication()` 可能**返回 null**，
  * 于是 `app.applicationInfo` 直接 NPE —— `runCatching` 拦住了异常，但
- * **`DexKitCoordinator.start()` 从未被调用**，DexKit 永不就绪，
- * 「任何答案为正确答案」「自定义分数」等依赖 DexKit 的功能整条静默失效。
+ * **`DexKitCoordinator.start()` 从未被调用**。
  *
- * 这里按**可靠性降序**试多条路，任一成功即返回：
+ * ## ★★ 2026-10-16 二次修复：上一版的四级兜底**在这台机器上全部返回 null**
+ *
+ * 换新包后的真机日志：
+ *
+ * ```
+ * DexKit: bootstrap from QuickAnswerHook, apkPath=null
+ * DexKit: bootstrap 失败 —— hostApkPath() 返回 null（借壳进程取不到 Application）
+ * ```
+ *
+ * 说明 `currentApplication()`、`ActivityThread.mInitialApplication` /
+ * `mBoundApplication`、`getSystemContext()` 在本进程**都取不到** ——
+ * 借壳进程的 `ActivityThread` 里确实没有绑定 Application。
+ *
+ * ### 决定性来源：**宿主 ClassLoader**
+ *
+ * 但有一条东西**一定存在且指向宿主 APK**：注入时框架交给模块的
+ * `PackageReadyParam.classLoader`（宿主 ClassLoader）。它是
+ * `PathClassLoader`/`DexClassLoader`/`BaseDexClassLoader`/`InMemoryDexClassLoader`
+ * 之一，其 `path`/`dexPath` 字段就是「宿主 APK 路径（可能还有 split/oat）」。
+ * 这条路绕开了整个 ActivityThread，**与进程状态、借壳实现都无关**。
+ *
+ * 调用方（[BaseHook] 子类）本身就持有这个 classLoader，所以能从内部传进来；
+ * 传 null 时退化为下面的反射路径。
+ *
+ * ## 顺序（可靠性降序）
+ *   0. **外部传入的宿主 ClassLoader**（最可靠）
  *   1. `ActivityThread.currentApplication()`
- *   2. `ActivityThread.currentActivityThread().mInitialApplication` / `mApplication`
- *   3. `ActivityThread.currentActivityThread().mBoundApplication.appInfo`
- *   4. `ActivityThread.getSystemContext()`（最后兜底）
+ *   2. `ActivityThread.currentActivityThread()` 的 `mInitialApplication` / `mBoundApplication.appInfo`
+ *   3. `ActivityThread.getSystemContext()`
+ *   4. **模块自身**的 ClassLoader 反查（兜底：至少能拿到模块 APK，供解压 so 用）
+ *
+ * @param hostClassLoader 宿主 ClassLoader（`PackageReadyParam.classLoader`），可空
  */
-fun hostApkPath(): String? {
+fun hostApkPath(hostClassLoader: ClassLoader? = null): String? {
+    // 0) 宿主 ClassLoader 直接反查（最可靠，不受进程状态影响）
+    fromClassLoader(hostClassLoader)?.let { return it }
+
     // 1) 最常见：currentApplication()
     currentApplicationOrNull()?.applicationInfo?.sourceDir
         ?.takeIf { it.isNotBlank() }?.let { return it }
@@ -84,7 +114,7 @@ fun hostApkPath(): String? {
         runCatching {
             val f = at.getDeclaredField("mBoundApplication").apply { isAccessible = true }
             val br = f.get(thread) ?: return@runCatching
-            val appInfo = br.javaClass.getField("appInfo").get(br) as? ApplicationInfo
+            val appInfo = runCatching { br.javaClass.getField("appInfo").get(br) as? ApplicationInfo }.getOrNull()
             appInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { return it }
         }
     }
@@ -96,5 +126,62 @@ fun hostApkPath(): String? {
         ctx?.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { return it }
     }
 
+    // 5) 最后兜底：模块自己的 ClassLoader（拿到的会是模块 APK —— 对 DexKit 无用，
+    //    但解压 .so 的场景仍需一个可用路径；调用方按需判断）。
+    fromClassLoader(XposedInitOrNull())?.let { return it }
+
     return null
 }
+
+/** 取模块自身 ClassLoader（用于最后的兜底反查）；取不到返回 null。 */
+private fun XposedInitOrNull(): ClassLoader? =
+    runCatching { Class.forName("cn.nizou.sxd.XposedInit").classLoader }.getOrNull()
+
+/**
+ * 从 ClassLoader 反查 APK 路径。
+ *
+ * 覆盖这些实现（字段名按「先精确、再兜底」试）：
+ *  - `dalvik.system.BaseDexClassLoader` 的 `pathList` → `DexPathList.dexElements` → `DexFile.path`
+ *  - `DexPathList` 的 `path` 字段 / `BaseDexClassLoader.path`（部分 ROM）
+ *  - `InMemoryDexClassLoader` 没有路径（返回 null，跳到下一策略）
+ *
+ * 返回值可能是「APK:oat:dex」拼接串，这里只取第一段（`:` 前），那就是 APK 路径。
+ */
+private fun fromClassLoader(cl: ClassLoader?): String? {
+    var cur = cl
+    var depth = 0
+    while (cur != null && depth++ < 5) {
+        // a) 直接读 path / dexPath 字段
+        runCatching {
+            for (name in listOf("path", "dexPath", "mDexPath")) {
+                val f = runCatching { cur!!.javaClass.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
+                val v = f?.get(cur) as? String
+                if (!v.isNullOrBlank()) firstApk(v)?.let { return it }
+            }
+        }
+        // b) BaseDexClassLoader.pathList → DexPathList.dexElements → DexFile.path
+        runCatching {
+            val pathListF = cur!!.javaClass.getDeclaredField("pathList").apply { isAccessible = true }
+            val pathList = pathListF.get(cur) ?: return@runCatching
+            val dexElementsF = pathList.javaClass.getDeclaredField("dexElements").apply { isAccessible = true }
+            val elements = dexElementsF.get(pathList) as? Array<*> ?: return@runCatching
+            for (el in elements) {
+                if (el == null) continue
+                val dfF = runCatching { el.javaClass.getDeclaredField("dexFile").apply { isAccessible = true } }.getOrNull()
+                val df = dfF?.get(el)
+                val pF = df?.javaClass?.let { runCatching { it.getDeclaredField("path").apply { isAccessible = true } }.getOrNull() }
+                val p = pF?.get(df) as? String
+                if (!p.isNullOrBlank()) firstApk(p)?.let { return it }
+            }
+        }
+        // c) 向父 ClassLoader 找一层（宿主 ClassLoader 通常由 BootClassLoader 之父持有）
+        cur = runCatching { cur!!.parent }.getOrNull()
+    }
+    return null
+}
+
+/** 从 `a.apk:b.oat:...` 里取第一个 `.apk` 段；没有则返回 null。 */
+private fun firstApk(raw: String): String? =
+    raw.split(File.pathSeparator)
+        .map { it.trim() }
+        .firstOrNull { it.endsWith(".apk", ignoreCase = true) && File(it).exists() }

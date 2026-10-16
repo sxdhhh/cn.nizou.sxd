@@ -217,12 +217,71 @@ object SimianV2AutomationPrefs {
     val effectiveQuickAnswer get() = quickAnswer || linkedCustomAnswer
     val effectiveAutoStroke get() = autoAnswer || linkedCustomAnswer
 }
-
-
-/** AutoPK 原生链路（PkNativeSession / RetrofitHook 捕获）开关。默认开。 */
+/**
+ * AutoPK 原生链路（PkNativeSession / RetrofitHook 捕获）开关。默认开。
+ */
 object PkNativePrefs {
     const val ENABLED = "pk_native_enabled"
     val enabled get() = modulePrefs.getBoolean(ENABLED, true)
+}
+
+/**
+ * **秒结算 + 自动接局**（2026-10-16 新增）。
+ *
+ * 目标：进 PK 后**不用手点、不用等开场动画**，自动认出这一局、等画板就绪、
+ * 把整包答案一次性交上去，直接进结算。
+ *
+ * ## 各参数含义
+ *
+ * | 键 | 默认 | 说明 |
+ * |---|---|---|
+ * | [ENABLED] | false | 秒结算总开关 |
+ * | [INTERVAL] | 0 | 题与题之间的间隔（毫秒）。0 = 连发 |
+ * | [SKIP_READY] | true | 跳过 READY/GO 开场动画等待 |
+ * | [AUTO_NEW_MATCH] | true | 自动识别新对局（match 响应出现新 pkIdStr 即视为新局） |
+ * | [WAIT_PAD_MS] | 12000 | 等画板就绪的最长时间（超时也尝试提交） |
+ * | [CAPTURE_OPPONENT] | true | 解析对手昵称 + 头像 |
+ */
+object PkInstantPrefs {
+    const val ENABLED = "pk_instant_enabled"
+    const val INTERVAL = "pk_instant_interval"
+    const val SKIP_READY = "pk_instant_skip_ready"
+    const val AUTO_NEW_MATCH = "pk_instant_auto_new_match"
+    const val WAIT_PAD_MS = "pk_instant_wait_pad_ms"
+    const val CAPTURE_OPPONENT = "pk_instant_capture_opponent"
+
+    val enabled get() = modulePrefs.getBoolean(ENABLED, false)
+    val interval get() = modulePrefs.getString(INTERVAL, "0")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    val skipReady get() = modulePrefs.getBoolean(SKIP_READY, true)
+    val autoNewMatch get() = modulePrefs.getBoolean(AUTO_NEW_MATCH, true)
+    val waitPadMs get() = modulePrefs.getString(WAIT_PAD_MS, "12000")?.toLongOrNull()?.coerceAtLeast(0L) ?: 12000L
+    val captureOpponent get() = modulePrefs.getBoolean(CAPTURE_OPPONENT, true)
+}
+
+/**
+ * **练习页自动化**（2026-10-16 新增）。
+ *
+ * 练习与 PK 是两条不同链路：
+ *  - PK 走 H5（`leo-web-oral-pk`）+ 画板提交；
+ *  - 练习走宿主原生 `QuickExercisePresenter`（`commitAnswer` / `nextQuestion(autoJump, strokes)`）。
+ *
+ * 所以这里的「自动提交画笔」= 自动调 `nextQuestion(true, 生成的笔画)`，
+ * 「一切答案为正确答案」= 让 `getAnswers()` 与 `commitAnswer` 都拿到正确答案。
+ *
+ * | 键 | 默认 | 说明 |
+ * |---|---|---|
+ * | [AUTO_STROKE] | false | 自动提交画笔 |
+ * | [ALWAYS_TRUE] | false | 一切答案为正确答案 |
+ * | [INTERVAL] | 1500 | 每题之间的间隔（毫秒）——太快服务端会判无效 |
+ */
+object PracticeAutoPrefs {
+    const val AUTO_STROKE = "practice_auto_stroke"
+    const val ALWAYS_TRUE = "practice_always_true"
+    const val INTERVAL = "practice_auto_interval"
+
+    val autoStroke get() = modulePrefs.getBoolean(AUTO_STROKE, false)
+    val alwaysTrue get() = modulePrefs.getBoolean(ALWAYS_TRUE, false)
+    val interval get() = modulePrefs.getString(INTERVAL, "1500")?.toLongOrNull()?.coerceAtLeast(0L) ?: 1500L
 }
 
 object Debug {

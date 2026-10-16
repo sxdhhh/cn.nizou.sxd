@@ -71,7 +71,11 @@ class SimianV2QuickAnswerHook(self: XposedInterface, classLoader: ClassLoader) :
         //
         // 改用 [hostApkPath]（多路兜底，取不到返回 null 而不是抛），并且**失败也打日志**，
         // 让下一轮真机一眼看出「没拿到路径」还是「拿到了但 init 失败」。
-        val apkPath = cn.nizou.sxd.util.hostApkPath()
+        //
+        // ★★ 2026-10-16 二次修复：把**宿主 ClassLoader** 传进去。
+        //    实测 `currentApplication()` 与 `ActivityThread` 各字段在本借壳进程里
+        //    全部取不到（日志 `apkPath=null`）；而 classLoader 一定存在且指向宿主 APK。
+        val apkPath = cn.nizou.sxd.util.hostApkPath(classLoader)
         logI("DexKit: bootstrap from QuickAnswerHook, apkPath=$apkPath")
         if (apkPath != null) {
             DexKitCoordinator.start(apkPath)

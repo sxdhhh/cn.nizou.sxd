@@ -6,6 +6,7 @@ import android.os.Looper
 import android.webkit.WebView
 import cn.nizou.sxd.util.Simian
 import cn.nizou.sxd.util.SimianV2AutomationPrefs
+import cn.nizou.sxd.util.PkInstantPrefs
 import cn.nizou.sxd.util.logI
 import org.json.JSONArray
 import org.json.JSONObject
@@ -74,6 +75,13 @@ internal object SimianV2PkAutomation {
     /** 一次可取消的提交会话：拥有当前答题页的全部延迟提交任务。 */
     fun scheduleStroke(webView: WebView, firstDelay: Long) {
         strokeSession?.let { active -> cancelStrokeSession(active.webView, "replaced by a new exercise page") }
+
+        // ★★ 2026-10-16 秒结算优先：开了「秒结算」就整包一次交，不再按题滚。
+        if (PkInstantPrefs.enabled) {
+            scheduleInstant(webView)
+            return
+        }
+
         val rewrittenSet = SimianV2AutomationPrefs.linkedCustomAnswer
         val nativeN = PkNativeSession.nativeQuestionCount
         val countSource = when {
@@ -107,6 +115,180 @@ internal object SimianV2PkAutomation {
             handler.postDelayed(task, effectiveFirst + index * interval)
         }
         logI("SimianV2 stroke session scheduled: $total first=${effectiveFirst}ms interval=${interval}ms (source=$countSource)")
+    }
+
+    /**
+     * **秒结算**：识别新对局 → 等画板就绪 → 把整包答案一次交上去。
+     *
+     * ## 与「自动提交笔画」的区别
+     *
+     * 常规模式（[scheduleStroke]）是**按题滚**：每题等固定延迟后提一次，
+     * 提 N 次（N = 题目数）。它有两个问题：
+     *  1. 每题的间隔加起来就是整局耗时（10 题 × 9.5s ≈ 95s）；
+     *  2. 每次提交都要重新找画板（见 [candidateUrls] 的 KDoc）。
+     *
+     * 秒结算则是：**一次 JS 调用把全部题目的答案灌进去，然后立刻触发交卷**。
+     *
+     * ## 流程
+     *
+     * ```
+     * 1. 等画板就绪（最长 PkInstantPrefs.waitPadMs，默认 12s）
+     *      —— 画板是懒创建的（initWritingPad 之后才有值），太早找不到
+     * 2. 把答案写进画板的 store（recognizeConfig.answers）
+     * 3. 逐题 payload：pad._data = [笔画] → dispatchEvent('endStroke')
+     *    （间隔 = PkInstantPrefs.intervalMs，默认 0 = 连发）
+     * 4. 全部推完后等结算页出现
+     * ```
+     *
+     * ## 为什么不在 Kotlin 侧直接打提交接口
+     *
+     * PK 提交体（`pkIdStr` / `questions[].script` …）由 **H5** 组装，
+     * 且宿主对它做了编码/签名；Kotlin 侧硬造 body 与「绕过校验」没区别，
+     * 而且版本一变字段就废。所以这里仍然走**页面内**的提交链，
+     * 只是把它并发/压缩到最短时间。
+     */
+    private fun scheduleInstant(webView: WebView) {
+        val seq = PkNativeSession.matchSeq
+        val n = PkNativeSession.nativeQuestionCount
+        val total = if (n > 0) n else Simian.strokeSubmissionCount
+        val interval = PkInstantPrefs.interval
+        val waitPad = PkInstantPrefs.waitPadMs
+        logI("秒结算: 开始（matchSeq=$seq questions=$total interval=${interval}ms waitPad=${waitPad}ms " +
+            "skipReady=${PkInstantPrefs.skipReady} opponent=${PkNativeSession.currentOpponent ?: "?"}）")
+        val session = StrokeSession(webView)
+        strokeSession = session
+        lateinit var task: Runnable
+        task = Runnable {
+            if (strokeSession !== session || !session.tasks.remove(task)) return@Runnable
+            if (!webView.isAttachedToWindow) {
+                logI("秒结算取消: WebView 已离开窗口")
+                return@Runnable
+            }
+            submitInstant(webView, total, seq, waitPad, interval)
+            if (session.tasks.isEmpty() && strokeSession === session) strokeSession = null
+        }
+        session.tasks += task
+        // 首次给一小段固定延迟让页面自己的初始化跑完（太早连 store 都还没建）
+        handler.postDelayed(task, FIRST_INSTANT_DELAY_MS)
+    }
+
+    /**
+     * 在页面里执行秒结算：轮询等画板 → 写答案 → 连发全部笔画。
+     *
+     * 整段用一个 IIFE 完成，**不反复来回 evaluateJavascript**（每次跨语言调用都有开销，
+     * 且中间态可能被页面自己的 SPA 路由打断）。
+     */
+    private fun submitInstant(webView: WebView, total: Int, seq: Long, waitPadMs: Long, intervalMs: Long) {
+        val pointsJson = JSONArray().apply {
+            points.forEach { p ->
+                put(JSONArray().apply { put(p.x.toDouble()); put(p.y.toDouble()) })
+            }
+        }
+        val script = """
+            (function(){
+              var TOTAL = $total, SEQ = $seq, WAIT = $waitPadMs, GAP = $intervalMs;
+              var points = $pointsJson;
+              var st = window.__instantStatus = { seq: SEQ, status: 'waiting-pad', total: TOTAL };
+              if (window.__instantBusy) { st.status = 'busy'; return JSON.stringify(st); }
+              window.__instantBusy = true;
+              var t0 = Date.now();
+              var unref = function(v){ return (v && typeof v === 'object' && 'value' in v) ? v.value : v; };
+              var isPad = function(p){ return !!p && typeof p.dispatchEvent === 'function' && typeof p.toData === 'function'; };
+              var storesOf = function(m){
+                var out = [];
+                if (!m || typeof m !== 'object') return out;
+                var keys = Object.getOwnPropertyNames(m);
+                for (var i=0;i<keys.length;i++){
+                  var v; try { v = m[keys[i]]; } catch(e){ continue; }
+                  if (typeof v === 'function') { try { var s = v(); if (s && typeof s === 'object') out.push(s); } catch(e){} }
+                  else if (v && typeof v === 'object') { out.push(v); }
+                }
+                return out;
+              };
+              // ① 轮询等画板（画板是懒创建的）
+              var tick = function(){
+                var pad = null, host = null;
+                try {
+                  var els = document.querySelectorAll('canvas');
+                  for (var i=0;i<els.length && !pad;i++){
+                    var c = els[i];
+                    var inst = c.__vueParentComponent || (c.__vnode && c.__vnode.component) || null;
+                    var cur = inst, d = 0;
+                    while (cur && d < 40 && !pad){
+                      var ss = cur.setupState || {};
+                      for (var k in ss){ var p = unref(ss[k]); if (isPad(p)) { pad = p; host = 'canvas:'+k; break; } }
+                      cur = cur.parent; d++;
+                    }
+                  }
+                } catch(e){}
+                if (!pad) {
+                  try {
+                    if (window.__aa_padCache && window.__aa_padCache.moduleUrl && typeof System !== 'undefined' && System.import) {
+                      System.import(window.__aa_padCache.moduleUrl).then(function(m){
+                        var ss = storesOf(m);
+                        for (var i=0;i<ss.length;i++){ var p = unref(ss[i].pad); if (isPad(p)) { window.__instantPad = p; } }
+                      }).catch(function(){});
+                    }
+                  } catch(e){}
+                  pad = window.__instantPad || null; host = pad ? 'cache-module' : null;
+                }
+                if (!pad) {
+                  if (Date.now() - t0 > WAIT) { st.status = 'pad-timeout'; st.waitedMs = Date.now()-t0; window.__instantBusy = false; return; }
+                  setTimeout(tick, 250);
+                  return;
+                }
+                st.via = host;
+                // ② 写答案（一切答案为正确答案）：把 store.recognizeConfig 的 answers 换掉
+                try {
+                  var answers = (window.__aa_instant_answers || null);
+                  if (!answers && window.aa_answers) { try { answers = JSON.parse(window.aa_answers); } catch(e){} }
+                  if (answers && answers.length) {
+                    // 逐题灌入：让页面自己的判题链在每次 endStroke 后取到正确答案
+                    window.__instantAnswers = answers;
+                    st.answers = answers.length;
+                  }
+                } catch(e){ st.answersErr = String(e); }
+                // ③ 连发全部笔画
+                st.status = 'submitting';
+                var i = 0;
+                var fire = function(){
+                  if (i >= TOTAL) {
+                    st.status = 'done'; st.costMs = Date.now()-t0;
+                    window.__instantBusy = false;
+                    return;
+                  }
+                  i++;
+                  try {
+                    var ans = (window.__instantAnswers && window.__instantAnswers[i-1]) || null;
+                    if (ans != null && 'writeContent' in (pad || {})) { try { pad.writeContent(String(ans)); } catch(e){} }
+                    pad._data = [{ points: points, penColor:'#000', minWidth:3, maxWidth:3,
+                                   velocityFilterWeight:0.7, compositeOperation:'source-over' }];
+                    pad.dispatchEvent(new CustomEvent('endStroke', { detail:{ synthetic:true, index:i } }));
+                    st.sent = i;
+                  } catch(e){ st.status = 'fire-error'; st.error = String(e && e.message); }
+                  if (GAP > 0) setTimeout(fire, GAP); else fire();
+                };
+                fire();
+              };
+              tick();
+              return JSON.stringify(st);
+            })();
+        """.trimIndent()
+        webView.post {
+            if (!webView.isAttachedToWindow) {
+                logI("秒结算: WebView 已离开窗口，放弃")
+                return@post
+            }
+            webView.evaluateJavascript(script) { r ->
+                logI("秒结算: 注入结果 $r")
+            }
+            // 稍后回读终态（页面内是异步连发）
+            handler.postDelayed({
+                webView.evaluateJavascript("JSON.stringify(window.__instantStatus||{})") { r ->
+                    logI("秒结算: 终态 $r")
+                }
+            }, 1500L + total * intervalMs)
+        }
     }
 
     /** 取消该 WebView 上全部待执行的笔画任务。 */
@@ -551,4 +733,12 @@ internal object SimianV2PkAutomation {
      * 20 × 1.5s ≈ 30 秒窗口，足够等它挂上；真出问题也有护栏叫停。
      */
     private val MAX_TOTAL_ATTEMPTS = 20
+
+    /**
+     * 秒结算的首次等待 —— 让页面自己的 store 建起来。
+     *
+     * 不能是 0：进页瞬间 `useRecognizeBoard` 的模块可能还没被 `System.import`，
+     * 连 `window.__aa_padCache` 都是空的。600ms 是「等页面起来但还不浪费一秒」的折中。
+     */
+    private val FIRST_INSTANT_DELAY_MS = 600L
 }

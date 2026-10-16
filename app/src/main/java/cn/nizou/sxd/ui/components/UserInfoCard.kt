@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.nizou.sxd.hook.PkNativeSession
 import cn.nizou.sxd.util.UserInfoStore
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Content_copy
@@ -158,10 +159,95 @@ fun UserInfoCard(modifier: Modifier = Modifier) {
                 )
             }
         }
+// ★★ 2026-10-16 新增：对手信息（从 PK match / 战绩接口解析）
+        //
+        // 用户要求「自动识别新对局以及对手头像」。对手数据来自
+        // [PkNativeSession]（RetrofitHook 只读解析 match 响应），这里只做展示。
+        // 没有数据时整块不渲染，不占位。
+        OpponentRow(refreshTick = refreshTick)
     }
 }
 
-/** 单个账号卡片：头像 + 昵称/ID；点击整卡或刷新图标立即刷新全部。 */
+/**
+ * 对手卡片：对手头像 + 昵称 + 对局 ID。
+ *
+ * ## 为什么单列一块而不是塞进账号列表
+ *
+ * 对手是**每局不同**的临时身份，而账号列表是**持久**的登录身份。
+ * 两者生命周期不同（对手每局换、账号跨局不变），混在一起会互相干扰渲染。
+ *
+ * 数据源 [PkNativeSession] 在 PK 页加载时由 `RetrofitHook` 填充；
+ * 本组件每 5 秒跟着 [refreshTick] 重组刷新。
+ */
+@Composable
+private fun OpponentRow(refreshTick: Int) {
+    val oppName = PkNativeSession.currentOpponent
+    val oppAvatarUrl = PkNativeSession.currentOpponentAvatar
+    val pkId = PkNativeSession.currentPkId
+    val seq = PkNativeSession.matchSeq
+    if (oppName.isNullOrBlank() && oppAvatarUrl.isNullOrBlank() && pkId.isNullOrBlank()) return
+
+    var avatar by remember(oppAvatarUrl) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(oppAvatarUrl, refreshTick) {
+        if (!oppAvatarUrl.isNullOrBlank()) {
+            avatar = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (URL(oppAvatarUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                        // 头像 CDN 对 UA 有要求，用浏览器 UA 避免 403
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13)")
+                    }
+                    conn.inputStream.use { BitmapFactory.decodeStream(it) }?.asImageBitmap()
+                }.getOrNull()
+            }
+        }
+    }
+    BaseItemContainer(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bmp = avatar
+                if (bmp != null) {
+                    Image(bitmap = bmp, contentDescription = "对手头像", modifier = Modifier.size(40.dp))
+                } else {
+                    Text("对", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("本局对手", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = oppName?.takeIf { it.isNotBlank() } ?: "（未解析到昵称）",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append("第 ").append(seq).append(" 局")
+                        if (!pkId.isNullOrBlank()) append(" · ").append(pkId.take(14))
+                    },
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
 @Composable
 private fun AccountRow(
     account: UserInfoStore.Account,

@@ -149,6 +149,16 @@ object UserInfoStore {
                 .ifBlank { pick("baseUserInfoVO", "avatarUrl") }.ifBlank { pick("baseUserInfoVO", "headUrl") }
                 .ifBlank { pick("userInfo", "avatarUrl") }.ifBlank { pick("userInfo", "headUrl") }
             if (name.isNotBlank() || uid.isNotBlank()) {
+                // ★★ 2026-10-16 修复「名字/头像被坏响应覆盖」。
+                //
+                // 真机日志（同一秒三次写入，最后一条胜出）：
+                //   28.781 updateFromJson: uid=1157242893 name=sxd46372～ avatar=https://...   ← 好
+                //   28.871 updateFromJson: uid=1157242893 name=null       avatar=              ← 覆盖成空
+                //   29.001 updateFromJson: uid=           name=/#、；/）～sxdWWWW… avatar=…     ← 更坏
+                //
+                // 旧写法无条件 `userId = uid` / `userName = name` / `avatarUrl = avatar`，
+                // **空值也照写**，于是顶层字段被反复清空。
+                // 现在：只有**非空**才覆盖；且 uid 为空时**不碰** userId。
                 if (uid.isNotBlank()) {
                     userId = uid
                     addToSubIds(uid)
@@ -156,7 +166,7 @@ object UserInfoStore {
                 }
                 if (name.isNotBlank()) userName = name
                 if (avatar.isNotBlank()) avatarUrl = avatar
-                logI("UserInfoStore updateFromJson: uid=$uid name=$name avatar=$avatar")
+                logI("UserInfoStore updateFromJson: uid=$uid name=$name avatar=${avatar.take(60)}")
             }
         }
     }
@@ -257,6 +267,57 @@ object UserInfoStore {
         val ids = LinkedHashSet(subAccountIds)
         if (ids.add(uid)) saveSubIds(ids.toList())
     }
+
+    /** 只登记子账号 ID（不写资料）—— 供 [UserProfileFetcher] 的 context 接口使用。 */
+    fun registerSubId(uid: String) {
+        if (uid.isNotBlank()) addToSubIds(uid)
+    }
+
+    /**
+     * **权威写入**（[UserProfileFetcher] 主动拉到的资料走这条）。
+     *
+     * ## 与 [updateFromJson] 的区别
+     *
+     * `updateFromJson` 是**被动嗅探** —— 宿主发什么响应就解析什么，其中混杂着
+     * **残缺/无关**的响应。真机日志（`auto_oral-2026-10-16.log`，同一秒三次写入）：
+     *
+     * ```
+     * 28.781  updateFromJson: uid=1157242893 name=sxd46372～ avatar=https://...   ← 好
+     * 28.871  updateFromJson: uid=1157242893 name=null       avatar=              ← 坏，覆盖了
+     * 29.001  updateFromJson: uid=           name=/#、；/）～sxdWWWW… avatar=…     ← 更坏
+     * ```
+     *
+     * 最后那条 `uid` 为空、`name` 是乱码 —— 界面显示的就是它。
+     *
+     * 权威写入有两个不同：
+     *  1. **uid 必填**（空 uid 直接丢弃）；
+     *  2. **写入时不做「空值不覆盖」之外的任何权衡** —— 因为是直接打官方
+     *     接口拿到的，可信度最高；同时**清掉该 uid 的乱码残留**。
+     *
+     * ## 乱码判定
+     *
+     * `/#、；/）～` 这类符号开头的名字是小猿自己存的服务端脏数据
+     * （用户把昵称改成了长串符号）。这里**不拦**（那是真实昵称），
+     * 只拦「同一 uid 被更短的垃圾串覆盖」——交给调用方按需处理。
+     */
+    fun ingestAuthoritative(uid: String, name: String, avatar: String) {
+        if (uid.isBlank()) return
+        addToSubIds(uid)
+        if (name.isBlank() && avatar.isBlank()) return
+        saveProfile(uid, name, avatar)
+        // 当前身份同步到顶层字段（卡片「当前账号」用）
+        val isCurrent = cookieValueOf("userid") == uid
+        if (isCurrent || userId.isBlank()) {
+            if (uid.isNotBlank()) userId = uid
+            if (name.isNotBlank()) userName = name
+            if (avatar.isNotBlank()) avatarUrl = avatar
+        }
+        logI("UserInfoStore authoritative: uid=$uid name=$name avatar=${avatar.take(60)} current=$isCurrent")
+    }
+
+    /** 从已采集 cookie 里取某个键的值（供 [ingestAuthoritative] 判「是不是当前身份」）。 */
+    private fun cookieValueOf(key: String): String? =
+        cookie.split(';').map { it.trim() }.firstOrNull { it.startsWith("$key=") }?.substringAfter('=')
 
     /** 合并 Set-Cookie（去重，保留最新值）。 */
     fun updateCookie(cookieHeader: String?) {
