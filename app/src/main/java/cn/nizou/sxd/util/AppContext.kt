@@ -12,11 +12,40 @@ import java.io.File
 
 /** 安全版：取不到返回 null，**不抛异常**。 */
 fun currentApplicationOrNull(): Application? = runCatching {
-    val at = Class.forName("android.app.ActivityThread")
-    // invoke 可能返回 null（借壳/早期进程），必须用 as? 而不是 as，
-    // 否则 Kotlin 的非空断言会在 null 上抛 NPE。
-    at.getMethod("currentApplication").invoke(null) as? Application
+    // ★★ 2026-10-16：**优先用显式捕获的宿主 Application**。
+    //
+    // 借壳进程里 `ActivityThread.currentApplication()` 返回 null（真机实证），
+    // 但 `Application.attach` 的 hook 一定能拿到真身 —— 由 [setHostApplication] 存进来。
+    // 这条路径**比任何反射都可靠**，所以排在最前。
+    hostApplication
+        ?: (Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication").invoke(null) as? Application)
 }.getOrNull()
+
+/**
+ * 显式捕获的宿主 Application（由 `XposedInit` 在 `Application.attach` 的 hook 里注入）。
+ *
+ * ## 为什么必须有
+ *
+ * 真机日志（2026-10-16，2.0.7）暴露了**两个连锁缺陷**：
+ *
+ * 1. **日志丢失**：20:58 那次启动，`attempt#2 trigger=retry1` 之前**没有**
+ *    `attempt#1 trigger=startHook` —— 因为 `WeLogger` 解析日志目录时反射
+ *    `currentApplication()` 拿到 null → `resolveLogsDir()` 返回 null → **日志直接丢**。
+ *    连带 `apkPath=` / `CL[]` 这些关键诊断行全都不见了。
+ *
+ * 2. **DexKit 拿不到 APK 路径**：同一条反射路径返回 null → 四级兜底全挂。
+ *
+ * 而 `Application.attach` 的 `chain.thisObject` **就是真正的宿主 Application**。
+ * 之前代码拿到了却只用于 ActivityProxy，没有保存下来。
+ */
+@Volatile
+private var hostApplication: Application? = null
+
+/** 由 `Application.attach` hook 调用：保存宿主 Application（幂等）。 */
+fun setHostApplication(app: Application) {
+    hostApplication = app
+}
 
 /**
  * 兼容旧签名：**与修复前的实现逐字等价**（取不到时在 `as Application` 处抛，

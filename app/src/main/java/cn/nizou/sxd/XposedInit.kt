@@ -132,6 +132,28 @@ class XposedInit : XposedModule() {
             hookExecutable("app_attach", attach).intercept { chain ->
                 val r = chain.proceed()
                 try {
+                    // ★★★ 2026-10-16 关键修复（第 4 次，终于找对方向）
+                    //
+                    // ## 为什么必须**最先**做这一件
+                    //
+                    // `Application.attach(ctx)` 的 `chain.thisObject` **就是真正的宿主 Application**。
+                    // 但此前代码只把它用在 ActivityProxy / LogOverlayWindow 上，**从未保存**。
+                    // 而所有其它地方（WeLogger 解析日志目录、hostApkPath 取 sourceDir）都在
+                    // 反射 `ActivityThread.currentApplication()` —— **借壳进程里它返回 null**。
+                    //
+                    // 后果（真机日志实证）：
+                    //   · `WeLogger` 拿不到 Context → `resolveLogsDir()` 返回 null → **日志直接丢**
+                    //     （这就是 `attempt#1 trigger=startHook`、`apkPath=`、`CL[]` 全部缺失的原因）；
+                    //   · `hostApkPath()` 全链路返回 null → DexKit 永不就绪。
+                    //
+                    // 这里把 Application 一次性交给两处：全局 Context 持有者 + 日志。
+                    val hostApp = chain.thisObject as? android.app.Application
+                    if (hostApp != null) {
+                        cn.nizou.sxd.util.setHostApplication(hostApp)
+                        cn.nizou.sxd.util.WeLogger.init(hostApp)
+                        Log.e("AutoOral", "host Application captured: pkg=" + hostApp.packageName +
+                            " sourceDir=" + hostApp.applicationInfo?.sourceDir)
+                    }
                     // ★★ 最先做：禁止 npatch「内置」（把模块编译进宿主 APK）。
                     // 判据 = manifest 被声明成 xposed 模块（xposedmodule=true）或宿主 APK 内带内置模块。
                     // 命中即中止宿主；只允许 npatch 注入/修补模式运行。强制开启（Common.blockNPatchEmbed）。

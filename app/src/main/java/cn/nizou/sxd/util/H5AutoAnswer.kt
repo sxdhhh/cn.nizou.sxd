@@ -99,19 +99,15 @@ object H5AutoAnswer {
 
   // ---------- 策略 A：DOM → Vue 实例 → setupState / _setupState ----------
   var scanVue = function(){
-    var els = document.querySelectorAll('*');
-    var cap = Math.min(els.length, 4000);
-    for (var i=0;i<cap;i++){
-      var el = els[i];
-      var inst = el.__vueParentComponent ||          // Vue 3
-                 el.__vue__ ||                        // Vue 2.7（部分构建保留）
-                 (el.__vnode && el.__vnode.component) ||
-                 null;
+    var seen = 0, hits = 0;
+    var scanInst = function(inst, depth){
       var d = 0;
       while (inst && d < 40){
-        // Vue 3: setupState；Vue 2.7 composition: _setupState / _setupProxy
+        seen++;
+        // Vue 3: setupState；Vue 2.7 composition: _setupState / _setupProxy / setupState
         var pools = [inst.setupState, inst._setupState, inst._setupProxy,
-                     inst.ctx, inst.proxy, inst.provides, inst._provided];
+                     inst.ctx, inst.proxy, inst.provides, inst._provided,
+                     inst['${'$'}options'] && inst['${'$'}options'].setup, inst._data];
         for (var p=0;p<pools.length;p++){
           var src = pools[p]; if (!src) continue;
           try {
@@ -119,13 +115,52 @@ object H5AutoAnswer {
             for (var k=0;k<keys.length;k++){
               var v; try { v = src[keys[k]]; } catch(e){ continue; }
               var uv = unref(v);
-              if (isStore(uv)) remember(uv);
+              if (isStore(uv)) { remember(uv); hits++; }
+              // Vue 2 composition 的 ref 可能被包在 refs 里
+              if (uv && typeof uv === 'object' && !isStore(uv)) {
+                try {
+                  var ks2 = Object.getOwnPropertyNames(uv);
+                  for (var q=0;q<ks2.length;q++){
+                    var w = unref(uv[ks2[q]]);
+                    if (isStore(w)) { remember(w); hits++; }
+                  }
+                } catch(e){}
+              }
             }
           } catch(e){}
         }
         inst = inst.parent; d++;
       }
-    }
+    };
+    // ① DOM 元素上的实例引用（Vue 3 有，Vue 2.7 生产构建通常没有）
+    try {
+      var els = document.querySelectorAll('*');
+      var cap = Math.min(els.length, 4000);
+      for (var i=0;i<cap;i++){
+        var el = els[i];
+        var inst = el.__vueParentComponent || el.__vue__ ||
+                   (el.__vnode && el.__vnode.component) || null;
+        if (inst) scanInst(inst, 0);
+      }
+    } catch(e){}
+    // ② ★★ 练习页（Vue 2.7）**唯一**入口：window.VUE_APP 是 Vue 根实例
+    //    （源码：`window.VUE_APP = new Vue({el:'#app',...})`）
+    try {
+      var root = window.VUE_APP;
+      if (root && typeof root['${'$'}children'] !== 'undefined') {
+        var walk2 = function(vm, depth){
+          if (!vm || depth > 30) return;
+          scanInst(vm, 0);
+          var ch = vm['${'$'}children'];
+          if (ch && ch.length) for (var i=0;i<ch.length;i++) walk2(ch[i], depth+1);
+        };
+        scanInst(root, 0);
+        var chs = root['${'$'}children'];
+        if (chs && chs.length) for (var i=0;i<chs.length;i++) walk2(chs[i], 1);
+      }
+    } catch(e){ say('VUE_APP err ' + (e && e.message)); }
+    ST.scanned = (ST.scanned || 0) + seen;
+    ST.hits = (ST.hits || 0) + hits;
   };
 
   // ---------- 策略 B：包装 addFrog，从打点参数里嗅 store ----------
@@ -213,16 +248,72 @@ object H5AutoAnswer {
   var round = 0;
   var tick = function(){
     round++;
-    if (!STORES.length) { try { scanVue(); } catch(e){} }
+    // 每轮都扫：Vue 2 的组件树在挂载/切页时会重建，扫一次不够
+    try { scanVue(); } catch(e){}
     if (!STORES.length && !ST._af) { ST._af = wrapAddFrog(); }
+
+    // ★★★ 策略 C（2026-10-16 新增）：**直接找 RecognizeBoard 组件的 canvas 并自己初始化**
+    //
+    // 源码（练习页 & PK 页同源）：
+    //   setup(){ var e = Ac(); ... var o = function(){ ...; e.initWritingPad(t); }; }
+    //   Ac() = yc() → { pad: tc, writeContent: ec, recognizeConfig: nc, onRecognize: sc, ... }
+    //
+    // `tc` 是**模块级 ref**，`yc()` 每次返回同一份。虽然 `setup()` 没把 store 暴露出来，
+    // 但 `initWritingPad` **被返回了**。调它 = `tc.value = new L(canvas)`。
+    // 我们拿到新 pad 后**自己 dispatchEvent('endStroke')** —— 此时页面自己的
+    // `tc.value.addEventListener('endStroke', cc)` 监听的是**旧 pad**，所以不会触发。
+    //
+    // 但反过来：只要我们能拿到**任意一个** store（比如从 canvas 所在组件的
+    // `_setupState`），就能调它的 `onRecognize`。所以 ③ 的目标是**找出 store**，
+    // 而不是 pad。这里把「找到 initWritingPad 的组件」当成最后线索记下来。
+    if (!STORES.length) {
+      try {
+        var root3 = window.VUE_APP;
+        var probe = function(vm, depth){
+          if (!vm || depth > 30) return null;
+          var pools = [vm._setupState, vm.setupState, vm._setupProxy, vm['${'$'}options'] && vm['${'$'}options'].setup];
+          for (var p=0;p<pools.length;p++){
+            var src = pools[p]; if (!src) continue;
+            try {
+              var ks = Object.getOwnPropertyNames(src);
+              for (var k=0;k<ks.length;k++){
+                var v; try { v = src[ks[k]]; } catch(e){ continue; }
+                if (typeof v === 'function' && String(v.name || '').indexOf('initWritingPad') >= 0) {
+                  ST.foundInitWritingPad = true;
+                }
+              }
+            } catch(e){}
+          }
+          // 组件的 props/data 里也可能直接带 recognizeConfig（外层把 store 拆开了）
+          try {
+            var dd = vm._data || {};
+            var dks = Object.getOwnPropertyNames(dd);
+            for (var q=0;q<dks.length;q++){
+              var dv = unref(dd[dks[q]]);
+              if (dv && typeof dv === 'object' && dv.answers) { ST.foundAnswersInData = dks[q]; }
+            }
+          } catch(e){}
+          if (vm['${'$'}options'] && vm['${'$'}options'].propsData) {
+            try {
+              var pd = vm['${'$'}options'].propsData;
+              if (pd.answerList || pd.answers) ST.foundAnswersInProps = true;
+            } catch(e){}
+          }
+          var ch = vm['${'$'}children'];
+          if (ch && ch.length) for (var i=0;i<ch.length;i++){ var r = probe(ch[i], depth+1); if (r) return r; }
+          return null;
+        };
+        if (root3 && root3['${'$'}children']) probe(root3, 0);
+      } catch(e){}
+    }
+
     if (STORES.length) {
       ST.status = 'have-store';
       ST.via = ST.via || 'vue-scan';
-      // 有 store 且设了题数上限就逐题喂
       if (ST.sent < ST.total) {
         var ok = false;
         for (var i=0;i<STORES.length && !ok;i++) ok = fire(STORES[i]);
-        if (!ok && round % 4 === 0) ST.status = 'store-but-IDLE';
+        if (!ok) ST.status = 'store-but-IDLE';
       } else {
         ST.status = 'done';
         return;
