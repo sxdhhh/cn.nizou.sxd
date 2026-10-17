@@ -154,15 +154,7 @@ class XposedInit : XposedModule() {
                         Log.e("AutoOral", "host Application captured: pkg=" + hostApp.packageName +
                             " sourceDir=" + hostApp.applicationInfo?.sourceDir)
                     }
-                    // ★★ 最先做：禁止 npatch「内置」（把模块编译进宿主 APK）。
-                    // 判据 = manifest 被声明成 xposed 模块（xposedmodule=true）或宿主 APK 内带内置模块。
-                    // 命中即中止宿主；只允许 npatch 注入/修补模式运行。强制开启（Common.blockNPatchEmbed）。
-                    runCatching {
-                        val hostApp = chain.thisObject as? android.app.Application
-                        if (cn.nizou.sxd.util.NPatchGuard.enforceOrKill(hostApp)) {
-                            return@intercept r
-                        }
-                    }.onFailure { Log.e("AutoOral", "NPatchGuard check failed", it) }
+                    // （NPatchGuard「禁止 npatch 内置」检测已整体移除，2026-10-17 用户要求。）
                     // 一次性迁移：把 h5_debug_console 的旧默认值（false）纠正为 true（Eruda 默认开）。
                     runCatching { cn.nizou.sxd.util.PK.migrateH5DebugConsoleDefault() }
                         .onFailure { Log.e("AutoOral", "migrate h5 debug console failed", it) }
