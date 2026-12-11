@@ -9,9 +9,9 @@ import cn.nizou.sxd.util.SimianV2AutomationPrefs
 import cn.nizou.sxd.util.PkInstantPrefs
 import cn.nizou.sxd.util.PracticeAutoPrefs
 import cn.nizou.sxd.util.H5AutoAnswer
+import cn.nizou.sxd.util.H5Clicker
 import cn.nizou.sxd.util.logI
 import org.json.JSONArray
-import org.json.JSONObject
 
 /**
  * SimianV2 页面自动化（笔画提交 / 结算页点击）。
@@ -124,10 +124,26 @@ internal object SimianV2PkAutomation {
     private fun scheduleInstant(webView: WebView) {
         val seq = PkNativeSession.matchSeq
         val n = PkNativeSession.nativeQuestionCount
-        val total = if (n > 0) n else Simian.strokeSubmissionCount
+        // 2026-12-11 修正：total 决定「交几题」，不能瞎猜。
+        //
+        // 旧逻辑 `if (n > 0) n else Simian.strokeSubmissionCount`，而
+        // `strokeSubmissionCount` 在「未自定义题数」时恒为 1 —— 于是每局只交 1 题，
+        // 10 题的卷子永远交不完，表现为「自动答题不工作」。
+        //
+        // 而 `n`（PkNativeSession.nativeQuestionCount）依赖宿主网络层捕获，
+        // 实测 H5 的 PK 请求**不经过宿主 okhttp** → 恒为 0。
+        //
+        // 新语义：
+        //   · 用户**显式**设了自定义题数 → 用那个值（他确实要限制）
+        //   · 否则传 **0** → 脚本自己持续交到页面不再推进为止（最稳）
+        //
+        // 0 不是「交 0 题」，而是「不限」—— 见 H5AutoAnswer 的 want/want=INF 分支。
+        val userCustom = Simian.strokeSubmissionCount
+        val total = if (n > 0) n else (if (userCustom > 1) userCustom else 0)
         val interval = PkInstantPrefs.interval
         val waitPad = PkInstantPrefs.waitPadMs
-        logI("秒结算: 开始（matchSeq=$seq questions=$total interval=${interval}ms waitPad=${waitPad}ms " +
+        logI("秒结算: 开始（matchSeq=$seq questions=${if (total > 0) total else "全部(自动)"} " +
+            "interval=${interval}ms waitPad=${waitPad}ms native=$n custom=$userCustom " +
             "skipReady=${PkInstantPrefs.skipReady} opponent=${PkNativeSession.currentOpponent ?: "?"}）")
         val session = StrokeSession(webView)
         strokeSession = session
@@ -169,6 +185,7 @@ internal object SimianV2PkAutomation {
         //   - 页面判对是 `answers.includes(recognizeResult)`，真实答案是 ["42"] 时
         //     `includes("1")` 为假 → 判错 → 不结算。
         // 现在由脚本自取，不再有覆盖问题。
+        // pointCount = 0 表示「不限」：脚本会一直交到页面自己不再推进（见 want=INF 分支）。
         val script = H5AutoAnswer.script(
             correctAnswer = "",
             pointCount = total.coerceAtLeast(0),
@@ -290,14 +307,34 @@ internal object SimianV2PkAutomation {
         handler.postDelayed(task, delay.coerceAtLeast(0L))
     }
 
+    /**
+     * 点击页面上的主操作按钮（**版本无关**）。
+     *
+     * ## 2026-12-11 重写
+     *
+     * 旧实现是 `textOf(e) === label`（**逐字全等**）—— 文案一改就静默失效。
+     * 而「继续PK」这类文案是运营可改的，甚至可能带空格/角标/拆成多个 span。
+     *
+     * 现在交给 [H5Clicker] 做四层匹配（全等 → 包含 → 词元 → 语义兜底），
+     * 并用「可见 + 可点 + 尺寸 + 位置」这类**结构性特征**代替精确类名。
+     */
     private fun click(webView: WebView, label: String) {
-        val text = JSONObject.quote(label)
-        val script = """(() => {
-            const t=$text, visible=e=>{if(!e)return false;const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0}, textOf=e=>(e.textContent||'').split(/\s+/).join('');
-            const button=[].slice.call(document.querySelectorAll('button,[role=button],.button,.btn,.retry,.modal-confirm,.bottom-content-button,.btn-confirm-wrap')).filter(e=>visible(e)&&textOf(e)===t)[0];
-            if(button) button.click(); else console.log('SimianV2 missing '+t);
-        })();""".trimIndent()
+        // 根据 label 选对应的多策略脚本；未知 label 也走通用语义兜底
+        val script = when {
+            label.contains("继续PK") || label.contains("下一局") -> H5Clicker.continuePk()
+            label.contains("开心收下") || label.contains("收下") -> H5Clicker.happyAccept()
+            label.contains("继续") -> H5Clicker.continueRank()
+            else -> H5Clicker.script(listOf(label))
+        }
         evaluate(webView, script, "点击" + label)
+        // 点完回读一次状态，便于真机核对到底命中哪一层
+        handler.postDelayed({
+            if (webView.isAttachedToWindow) {
+                webView.evaluateJavascript(H5Clicker.STATUS_SCRIPT) { r ->
+                    logI("SimianV2 点击状态(" + label + "): " + r)
+                }
+            }
+        }, 900L)
     }
 
     private fun evaluate(webView: WebView, script: String, action: String) = webView.post {

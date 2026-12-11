@@ -72,33 +72,155 @@ object H5AutoAnswer {
         val ans = correctAnswer.replace("\\", "\\\\").replace("'", "\\'")
         return """
 (function(){
-  if (window.__aa_submit) { window.__aa_submit.rescan = true; return 'already'; }
+  // ============ 幂等：同一页面重复注入只更新参数，不重开会话 ============
+  var prev = window.__aa_submit;
+  if (prev && prev.status !== 'done' && prev.status !== 'giveup') {
+    prev.rescan = true;
+    if ($pointCount > 0) prev.total = $pointCount;
+    return 'already:' + prev.status;
+  }
+
   var ST = window.__aa_submit = {
-    ver: '3.0', status: 'init', correct: '$ans', total: $pointCount,
-    sent: 0, via: null, strokePoints: 0, log: [], rescan: false
+    ver: '6.0', status: 'init', correct: '$ans', total: $pointCount,
+    sent: 0, via: null, strokePoints: 0, log: [], rescan: false,
+    stores: 0, tried: 0, submitVia: [], lastAns: null
   };
-  var say = function(m){ ST.log.push(String(m)); if (ST.log.length > 60) ST.log.shift(); };
+  var say = function(m){ ST.log.push(String(m)); if (ST.log.length > 80) ST.log.shift(); };
 
+  /* ================= 工具 ================= */
   var unref = function(v){ return (v && typeof v === 'object' && 'value' in v) ? v.value : v; };
-  var isStore = function(o){
-    return !!o && typeof o === 'object' &&
-      ('recognizeConfig' in o || 'onRecognize' in o || 'writeContent' in o || 'pad' in o);
+  /**
+   * 拍平 ref。
+   *
+   * ⚠️ 关键：`onRecognize` 本身就是**一个 ref 包着函数**（`h(e=>{})`），
+   * unref 之后拿到的就是函数本身。旧实现把函数当 getter 调一次再取值，
+   * 结果得到 undefined → 认不出提交出口（真机表现为 partial/giveup）。
+   *
+   * 正确做法：只有「对象上的无参方法」才当 getter 试，**函数值本身原样返回**。
+   */
+  var flat = function(v, asGetter){
+    var x = unref(v);
+    if (typeof x === 'function') {
+      if (!asGetter) return x;              // 函数值本身 = 想要的东西
+      try { return unref(x()); } catch(e){ return null; }
+    }
+    return unref(x);
   };
-  var STORES = [];
-  var remember = function(o){ if (isStore(o) && STORES.indexOf(o) < 0) STORES.push(o); };
-  /** 上一次交过的答案（用于「页面还没推进」时避免重复提交同一题）。 */
-  var lastSentAns = null;
 
-  // =====================================================================
-  // ① 笔迹生成：按字符造「密集手写点集」
-  //
-  //   服务端会判「笔迹像不像真人手写」：稀疏折线 / 单点会被判外挂。
-  //   真机每笔约 21 点、整题 21~24 点（tools/measure-canvas.js 实测）。
-  //   所以每个字形都重采样成 21 点，并加确定性抖动。
-  //
-  //   字形坐标是 0..1 归一化（与真机书写区口径一致），最后映射到书写区像素：
-  //     书写区实测  x 125.2~303.1  y 454.1~571.8
-  // =====================================================================
+  /* ================= ① store 发现（多路） ================= */
+  var CAND = [];
+  var score = function(o){
+    if (!o || typeof o !== 'object') return 0;
+    var s = 0;
+    try {
+      if ('recognizeConfig' in o) s += 4;
+      if ('onRecognize' in o) s += 4;
+      if ('writeContent' in o) s += 3;
+      if ('pad' in o) s += 2;
+      if ('answers' in o) s += 1;
+    } catch(e){}
+    return s;
+  };
+  var remember = function(o){
+    if (!o || typeof o !== 'object') return;
+    var s = score(o);
+    if (s <= 0) return;
+    for (var i = 0; i < CAND.length; i++) if (CAND[i].o === o) return;
+    CAND.push({ o: o, s: s });
+    CAND.sort(function(a, b){ return b.s - a.s; });
+  };
+  var harvest = function(m){
+    if (!m || typeof m !== 'object') return;
+    remember(m);
+    try {
+      var ks = Object.getOwnPropertyNames(m);
+      for (var i = 0; i < ks.length; i++){
+        var v; try { v = m[ks[i]]; } catch(e){ continue; }
+        remember(v);
+        if (typeof v === 'function') { try { remember(v()); } catch(e){} }
+      }
+    } catch(e){}
+  };
+  var scanVue = function(){
+    var seen = 0;
+    var probe = function(inst, depth){
+      if (!inst || depth > 40 || seen > 1200) return;
+      seen++;
+      var pools = [inst.setupState, inst._setupState, inst._setupProxy, inst.ctx,
+                   inst.proxy, inst.provides, inst._provided, inst.data];
+      for (var i = 0; i < pools.length; i++){
+        var p = pools[i]; if (!p) continue;
+        remember(p);
+        try {
+          var ks = Object.keys(p);
+          for (var k = 0; k < ks.length; k++){ try { remember(p[ks[k]]); } catch(e){} }
+        } catch(e){}
+      }
+      try {
+        var ch = inst['${'$'}children'];
+        if (ch && ch.length) for (var j = 0; j < ch.length; j++) probe(ch[j], depth + 1);
+      } catch(e){}
+    };
+    try { if (window.VUE_APP) probe(window.VUE_APP, 0); } catch(e){}
+    try {
+      var all = document.querySelectorAll('*');
+      for (var i2 = 0; i2 < all.length && seen < 1200; i2++){
+        var el = all[i2];
+        if (el.__vue__) probe(el.__vue__, 0);
+        if (el.__vueParentComponent) probe(el.__vueParentComponent, 0);
+      }
+    } catch(e){}
+    return seen;
+  };
+  var scanModules = function(){
+    var n = 0;
+    try {
+      if (window.__webpack_require__ && window.__webpack_require__.c) {
+        var c = window.__webpack_require__.c;
+        for (var id in c) {
+          try { harvest(c[id] && c[id].exports); n++; } catch(e){}
+        }
+      }
+    } catch(e){}
+    try {
+      if (window.System && typeof window.System.entries === 'function') {
+        var it = window.System.entries();
+        for (var e = it.next(); !e.done; e = it.next()) {
+          try { harvest(e.value && e.value[1]); n++; } catch(err){}
+        }
+      }
+    } catch(e){}
+    return n;
+  };
+
+  /* ================= ② 答案获取（多源） ================= */
+  var pickAnswer = function(store){
+    if (ST.correct) return String(ST.correct);
+    var cfg = flat(store.recognizeConfig) || {};
+    var cands = [cfg.answers, cfg.answer, cfg.correctAnswer, cfg.rightAnswer,
+                 store.answers, store.answer];
+    for (var i = 0; i < cands.length; i++){
+      var v = flat(cands[i], true);
+      if (Array.isArray(v) && v.length) {
+        var s = String(v[0]);
+        if (s && s !== 'undefined' && s !== 'null') return s;
+      }
+      if (typeof v === 'string' && v && v !== 'undefined' && v !== 'null') return v;
+      if (typeof v === 'number') return String(v);
+    }
+    var q = flat(store.question) || flat(store.currentQuestion) || flat(store.item);
+    if (q) {
+      var qa = [q.answer, q.correctAnswer, q.rightAnswer, q.result];
+      for (var j = 0; j < qa.length; j++){
+        var qv = flat(qa[j]);
+        if (typeof qv === 'string' && qv) return qv;
+        if (typeof qv === 'number') return String(qv);
+      }
+    }
+    return '';
+  };
+
+  /* ================= ③ 笔迹生成（含未知字符退化） ================= */
   var CANVAS_W = 178, CANVAS_H = 118, ORIGIN_X = 125.2, ORIGIN_Y = 454.1;
   var GLYPHS = {
     '0': [[[0.50,0.08],[0.68,0.14],[0.78,0.32],[0.80,0.52],[0.76,0.72],[0.62,0.88],[0.45,0.92],[0.30,0.86],[0.22,0.70],[0.20,0.50],[0.24,0.30],[0.36,0.14],[0.52,0.09]]],
@@ -119,9 +241,10 @@ object H5AutoAnswer {
     '×': [[[0.28,0.24],[0.38,0.34],[0.50,0.48],[0.62,0.62],[0.72,0.74],[0.72,0.26],[0.62,0.38],[0.50,0.50],[0.37,0.62],[0.28,0.72]]],
     'x': [[[0.28,0.24],[0.38,0.34],[0.50,0.48],[0.62,0.62],[0.72,0.74],[0.72,0.26],[0.62,0.38],[0.50,0.50],[0.37,0.62],[0.28,0.72]]],
     '/': [[[0.70,0.16],[0.62,0.30],[0.54,0.44],[0.46,0.58],[0.38,0.72],[0.30,0.86]]],
+    ':': [[[0.50,0.32],[0.50,0.34],[0.50,0.36],[0.50,0.62],[0.50,0.64],[0.50,0.66]]],
+    '.': [[[0.50,0.86],[0.50,0.88],[0.50,0.90]]],
     '?': [[[0.26,0.30],[0.30,0.18],[0.44,0.10],[0.58,0.14],[0.64,0.26],[0.60,0.40],[0.50,0.50],[0.46,0.60],[0.46,0.68]]]
   };
-  /** 确定性伪随机（同一 seed 同结果，便于复现）。 */
   var rnd = function(seed){
     var a = (seed >>> 0) || 1;
     return function(){ a |= 0; a = (a + 0x6D2B79F5) | 0;
@@ -129,7 +252,6 @@ object H5AutoAnswer {
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   };
-  /** 把一条折线按弧长重采样成 n 点（对齐真机「一笔 ~21 点」）。 */
   var resample = function(pts, n){
     if (!pts || !pts.length) return [];
     if (pts.length === 1) return [[pts[0][0], pts[0][1]]];
@@ -150,10 +272,6 @@ object H5AutoAnswer {
     }
     return out;
   };
-  /**
-   * 为「答案字符串」生成笔迹点集（像素坐标）。
-   * 返回 Array<Array<{x,y}>>，与页面 G.value / pathPoints 同结构。
-   */
   var buildStrokes = function(text, seed){
     var chars = String(text || '').split('');
     if (!chars.length) return [];
@@ -162,15 +280,16 @@ object H5AutoAnswer {
     var R = rnd((seed >>> 0) || 7);
     var out = [];
     for (var ci = 0; ci < chars.length; ci++){
-      var g = GLYPHS[chars[ci]];
-      if (!g) continue;
+      var ch = chars[ci];
+      var g = GLYPHS[ch] || GLYPHS[ch.toUpperCase()] ||
+              [[[0.20,0.50],[0.35,0.46],[0.50,0.50],[0.65,0.54],[0.80,0.50]]];
       var ox = ORIGIN_X + cellW * ci + (cellW - sx) / 2;
       var oy = ORIGIN_Y + (cellH - sy) / 2;
       for (var si = 0; si < g.length; si++){
         var pts = resample(g[si], 21);
         var stroke = [];
         for (var pi = 0; pi < pts.length; pi++){
-          var jx = (R() - 0.5) * 1.6, jy = (R() - 0.5) * 1.6;   // ±0.8px 手抖
+          var jx = (R() - 0.5) * 1.6, jy = (R() - 0.5) * 1.6;
           stroke.push({ x: +(ox + pts[pi][0]*sx + jx).toFixed(2),
                         y: +(oy + pts[pi][1]*sy + jy).toFixed(2) });
         }
@@ -180,85 +299,23 @@ object H5AutoAnswer {
     return out;
   };
 
-  // =====================================================================
-  // ② store 发现（三条路，全部只读）
-  // =====================================================================
-  var harvest = function(m){
-    if (!m || typeof m !== 'object') return;
-    try {
-      var ks = Object.getOwnPropertyNames(m);
-      for (var i = 0; i < ks.length; i++){
-        var v; try { v = m[ks[i]]; } catch(e){ continue; }
-        if (typeof v === 'function') { try { remember(v()); } catch(e){} }
-        else if (v && typeof v === 'object') { remember(v); }
-      }
-    } catch(e){}
-  };
-  var scanVue = function(){
-    var seen = 0;
-    var probe = function(inst, depth){
-      if (!inst || depth > 40) return;
-      seen++;
-      var pools = [inst.setupState, inst._setupState, inst._setupProxy, inst.ctx,
-                   inst.proxy, inst.provides, inst._provided];
-      for (var i = 0; i < pools.length; i++){
-        var p = pools[i]; if (!p) continue;
-        try { remember(p); } catch(e){}
-        try {
-          var ks = Object.keys(p);
-          for (var k = 0; k < ks.length; k++){ try { remember(p[ks[k]]); } catch(e){} }
-        } catch(e){}
-      }
-      var ch = inst['${'$'}children'];
-      if (ch && ch.length) for (var i2 = 0; i2 < ch.length; i2++) probe(ch[i2], depth + 1);
-    };
-    try { if (window.VUE_APP) probe(window.VUE_APP, 0); } catch(e){}
-    try {
-      var all = document.querySelectorAll('*');
-      for (var i3 = 0; i3 < all.length && seen < 900; i3++){
-        var el = all[i3];
-        if (el.__vue__) probe(el.__vue__, 0);
-        if (el.__vueParentComponent) probe(el.__vueParentComponent, 0);
-      }
-    } catch(e){}
-    return seen;
-  };
-
-  // =====================================================================
-  // ③ 交卷：把正确答案 + 自造笔迹直接交给 onRecognize
-  // =====================================================================
-  var submitOne = function(store, idx){
-    var cfgRef = store.recognizeConfig;
-    var cfg = unref(cfgRef) || {};
-    var answers = cfg.answers || [];
-    var correct = ST.correct || (answers.length ? String(answers[0]) : '');
-    if (!correct){ say('no-answer(answers=' + JSON.stringify(answers) + ')'); return false; }
-
-    var onRec = unref(store.onRecognize);
-    if (typeof onRec !== 'function'){ say('onRecognize-not-fn:' + typeof onRec); return false; }
-
-    // 连续两轮拿到同一题（页面还没推进）→ 不再重复交，等它推进。
-    //   ⚠️ 但不能因此卡死：若页面题数就只 1 题（PK 单题模式），同一答案是正常的，
-    //      所以只在「已经交过 >=1 次且答案与上一次相同」时才跳过。
-    if (ST.sent > 0 && lastSentAns === correct){
-      say('same-answer-wait:' + correct);
-      return false;
+  /* ================= ④ 提交出口（多路） ================= */
+  var findSubmitter = function(store){
+    var names = ['onRecognize', 'onSubmit', 'submit', 'commit', 'onAnswer', 'onResult'];
+    for (var i = 0; i < names.length; i++){
+      var f = flat(store[names[i]]);      // 函数值原样返回（见 flat 说明）
+      if (typeof f === 'function') return { fn: f, via: names[i] };
     }
-
-    // ★ 造笔迹（服务端判卷靠它，也供页面重绘）
-    var strokes = buildStrokes(correct, (idx + 1) * 31 + 7);
-    if (!strokes.length){ say('no-glyph:' + correct); return false; }
-    var points = 0; for (var i = 0; i < strokes.length; i++) points += strokes[i].length;
-    ST.strokePoints = points;
-
-    // ★★ 关键一步：pathPoints 取自 writeContent.value（G.value），不是识别结果。
-    //    只填 recognizeResult 会交出空笔迹 → 服务端判「未作画」。
-    try { if (store.writeContent && 'value' in store.writeContent) store.writeContent.value = strokes; } catch(e){}
-    try { if (store.writeContent !== undefined && !(store.writeContent && 'value' in store.writeContent)) { /* 非 ref，忽略 */ } } catch(e){}
-
-    // ★ 同时把笔迹塞进画板（页面重绘 / 后续真·抬笔也一致）
+    return null;
+  };
+  var writeStrokes = function(store, strokes){
+    var wc = store.writeContent;
     try {
-      var pad = unref(store.pad);
+      if (wc && typeof wc === 'object' && 'value' in wc) wc.value = strokes;
+      else if (wc !== undefined) store.writeContent = strokes;
+    } catch(e){}
+    try {
+      var pad = flat(store.pad);
       if (pad && typeof pad === 'object'){
         pad._data = [{ points: strokes[0], penColor: '#000', minWidth: 3, maxWidth: 3,
                        velocityFilterWeight: 0.7, compositeOperation: 'source-over' }];
@@ -268,55 +325,136 @@ object H5AutoAnswer {
         }
       }
     } catch(e){}
-
-    // ★ 交卷（answer 恒 1：判对只看 answers.includes，而 recognizeResult 就是正确答案）
-    try {
-      onRec({ recognizeResult: correct, pathPoints: strokes, answer: 1, showReductionFraction: 0 });
-      ST.sent++;
-      ST.via = 'onRecognize';
-      lastSentAns = correct;
-      say('sent#' + ST.sent + ' ans=' + correct + ' pts=' + points + ' strokes=' + strokes.length);
-      return true;
-    } catch(e){ say('onRec-err:' + (e && e.message)); return false; }
   };
 
-  // =====================================================================
-  // ④ 提交循环：跟随页面题数（total=0 表示「一直交到页面自己结束」）
-  //
-  //    每一轮都**重新读**当前题的正确答案 —— 页面前进到下一题后
-  //    `recognizeConfig.answers` 会变，所以不能只读一次。
-  //    交完等 intervalMs 让页面的判题动画/推进跑完，再交下一题。
-  // =====================================================================
+  /** 上一次交过的 questionIndex（页面真实推进信号）。 */
+  var lastQIndex = null;
+
+  /**
+   * 读当前题号。官方 recognizeConfig 带 `questionIndex`（见 Oral 的 Ot()），
+   * 它由页面在 `Nt()` 里 `he.value++` 后重新注册时更新 —— 这是**最可靠的推进信号**。
+   *
+   * 为什么不能拿「答案」去重：一局里连续两题答案相同（例如都是 ">"）非常常见，
+   * 按答案去重会把第二题当「还没推进」而跳过 → 那题永不提交 → 页面卡住。
+   */
+  var currentQIndex = function(store){
+    var rc = flat(store.recognizeConfig);
+    if (rc && typeof rc === 'object'){
+      var qi = rc.questionIndex;
+      if (qi == null) qi = rc.questionIdx;
+      if (qi == null) qi = rc.index;
+      if (qi != null) return Number(qi);
+    }
+    return null;
+  };
+
+  var trySubmit = function(store, idx){
+    var ans = pickAnswer(store);
+    if (!ans){ return 'no-answer'; }
+
+    // 用 questionIndex 判断是否同一题；取不到该字段时才退回「答案」判断
+    var qi = currentQIndex(store);
+    if (qi != null) {
+      if (ST.sent > 0 && lastQIndex === qi) return 'same';
+    } else if (ST.sent > 0 && ST.lastAns === ans) {
+      return 'same';
+    }
+
+    var sub = findSubmitter(store);
+    if (!sub) return 'no-submitter';
+
+    var strokes = buildStrokes(ans, (idx + 1) * 31 + 7);
+    if (!strokes.length) return 'no-glyph';
+    var pts = 0; for (var i = 0; i < strokes.length; i++) pts += strokes[i].length;
+    ST.strokePoints = pts;
+
+    writeStrokes(store, strokes);
+
+    // ① 先把正确答案写回 recognizeConfig，让页面自己的 `answers.includes()` 判对逻辑也成立
+    //    （官方 Oe(e)= answers.includes(e) ? 1 : 0；只有向量里有这个答案，answer 才会是 1）。
+    try {
+      var rc = flat(store.recognizeConfig);
+      if (rc && typeof rc === 'object') {
+        if (!Array.isArray(rc.answers) || !rc.answers.length) rc.answers = [ans];
+        else if (rc.answers.indexOf(ans) < 0) rc.answers.push(ans);
+      }
+    } catch(e){}
+
+    var payload = { recognizeResult: ans, pathPoints: strokes, answer: 1, showReductionFraction: 0 };
+    try {
+      sub.fn(payload);
+      ST.sent++;
+      ST.via = sub.via;
+      if (ST.submitVia.indexOf(sub.via) < 0) ST.submitVia.push(sub.via);
+      ST.lastAns = ans;
+      lastQIndex = (qi != null ? qi : null);
+      say('sent#' + ST.sent + ' via=' + sub.via + ' ans=' + ans +
+          ' q=' + (qi == null ? '?' : qi) + ' pts=' + pts);
+      return 'sent';
+    } catch(e){ say('submit-err(' + sub.via + '):' + (e && e.message)); return 'error'; }
+  };
+
+  /* ================= ⑤ 主循环 ================= */
   var started = Date.now();
   var round = 0;
-  var INF = 999;
+  var INF = 9999;
   var want = ST.total > 0 ? ST.total : INF;
+  var lastProgressAt = Date.now();
+
   var tick = function(){
     round++;
-    if (round === 1 || round % 10 === 0){
-      var seen = scanVue();
-      ST.scanned = (ST.scanned || 0) + seen;
-      if (round === 1) ST.log.push('scan-seen=' + seen);
+    if (round === 1 || round % 10 === 0) {
+      scanVue();
+      if (round === 1) { scanModules(); }
+      ST.stores = CAND.length;
+      if (round === 1) say('scan: candidates=' + CAND.length);
     }
-    if (STORES.length){
-      ST.status = 'have-store';
-      ST.via = ST.via || 'scan';
-      // 只看第一个命中的 store（页面只有一个 useRecognizeBoard 实例）
-      var store = STORES[0];
-      var ok = submitOne(store, ST.sent);
-      if (ok){
-        if (ST.sent >= want){ ST.status = 'done'; return; }
-        // 等页面推进（判题动画 / 下一题渲染），再交下一题
-        setTimeout(tick, $intervalMs > 0 ? $intervalMs : 600);
-        return;
-      }
-      // 提交失败（通常是这一轮 answers 还没就绪）→ 再等等重试，不消耗 sent
-    } else if (round % 10 === 0){
+
+    if (!CAND.length) {
       ST.status = 'no-store';
+      if (Date.now() - started < $waitPadMs) { setTimeout(tick, 300); return; }
+      ST.status = 'giveup';
+      say('giveup: no store after ' + $waitPadMs + 'ms');
+      return;
     }
-    if (Date.now() - started < $waitPadMs) setTimeout(tick, 300);
-    else if (ST.status !== 'done') ST.status = ST.sent > 0 ? 'partial' : 'giveup';
+
+    ST.status = 'have-store';
+
+    var progress = false;
+    for (var i = 0; i < CAND.length && i < 6; i++) {
+      var r = trySubmit(CAND[i].o, ST.sent);
+      ST.tried++;
+      if (r === 'sent') { progress = true; break; }
+      if (r === 'no-answer' || r === 'no-submitter') continue;
+      if (r === 'same') { break; }
+    }
+
+    if (progress) {
+      lastProgressAt = Date.now();
+      if (ST.sent >= want) { ST.status = 'done'; say('done: sent=' + ST.sent); return; }
+      setTimeout(tick, $intervalMs > 0 ? $intervalMs : 600);
+      return;
+    }
+
+    var idle = Date.now() - lastProgressAt;
+
+    // ★ 不限题数模式（want === INF）下，「页面不再推进」就是**正常完成**：
+    //   此时 ST.sent 已等于本局实际题数，页面自己会跳到结算页。
+    //   不能标成 partial —— 那会在真机日志里看起来像失败。
+    if (want === INF && ST.sent > 0 && idle > 1500) {
+      ST.status = 'done';
+      say('done(all): sent=' + ST.sent + ' 页面已无新题');
+      return;
+    }
+
+    if (idle > $waitPadMs * 2) {
+      ST.status = ST.sent > 0 ? 'partial' : 'giveup';
+      say('timeout: sent=' + ST.sent + ' idle=' + idle + 'ms');
+      return;
+    }
+    setTimeout(tick, 400);
   };
+
   tick();
   return 'started';
 })();

@@ -198,13 +198,83 @@ object SimianV2AutomationPrefs {
     val retryDelay get() = modulePrefs.getString(RETRY_DELAY, "20")?.toLongOrNull()?.coerceAtLeast(0L) ?: 20L
     val quickSubmit get() = modulePrefs.getBoolean(QUICK_SUBMIT, false)
     val quickDelay get() = modulePrefs.getString(QUICK_DELAY, "600")?.toLongOrNull()?.coerceAtLeast(0L) ?: 600L
-    val autoHappyAccept get() = modulePrefs.getBoolean(HAPPY_ACCEPT, false)
-    val autoContinue get() = modulePrefs.getBoolean(CONTINUE, false)
-    val autoContinuePk get() = modulePrefs.getBoolean(CONTINUE_PK, false)
+    // ---- 结果页：三个动作合并为「自动下一局」（2026-12-11） ----
+    //
+    // 用户要求「把结果页的三个功能合并为一个自动下一局」。
+    //
+    // 旧语义是三个独立开关（开心收下 / 继续 / 继续 PK），实测这三位永远
+    // 在同一个结果页上**按顺序**出现：不点「开心收下」就出不来「继续」，
+    // 不点「继续」就到不了下一局。所以拆成三个开关除了增加理解成本，
+    // 没有任何实际自由度 —— 少开一个就卡在半路。
+    //
+    // 新语义：一个 [AUTO_NEXT_MATCH] 控制整条链，内部按顺序走三次点击。
+    // 三个旧键保留为**兼容读取**（老用户开过任一个 → 视为开启），
+    // 但不再写入；下次保存时会把统一的新键写实。
+    const val AUTO_NEXT_MATCH = "simianv2_auto_next_match"
+
+    /**
+     * 自动下一局：结果页出现后，按「开心收下 → 继续 → 继续PK」顺序自动点完，进入下一局。
+     *
+     * 兼容旧键：`simianv2_happy_accept` / `simianv2_continue` / `simianv2_continue_pk`
+     * 任一为 true 时，视为开启（老用户不会因为升级而突然失效）。
+     */
+    val autoNextMatch: Boolean
+        get() {
+            if (modulePrefs.contains(AUTO_NEXT_MATCH)) {
+                return modulePrefs.getBoolean(AUTO_NEXT_MATCH, false)
+            }
+            // 新键从未写过 → 迁移判定：老用户开过任一旧开关就继承为开启
+            val legacy = modulePrefs.getBoolean(HAPPY_ACCEPT, false) ||
+                modulePrefs.getBoolean(CONTINUE, false) ||
+                modulePrefs.getBoolean(CONTINUE_PK, false)
+            return legacy
+        }
+
+    @Deprecated("合并进 autoNextMatch", ReplaceWith("autoNextMatch"))
+    val autoHappyAccept get() = autoNextMatch
+
+    @Deprecated("合并进 autoNextMatch", ReplaceWith("autoNextMatch"))
+    val autoContinue get() = autoNextMatch
+
+    @Deprecated("合并进 autoNextMatch", ReplaceWith("autoNextMatch"))
+    val autoContinuePk get() = autoNextMatch
+    // ---- PK 答题：两个开关合并为「自动答题」（2026-12-11） ----
+    //
+    // 用户要求「把 pk 答题的自动提交画笔和搜题立即提交合并成自动答题」。
+    //
+    // 旧语义：`AUTO_ANSWER`（自动提交画笔）+ `QUICK_SUBMIT`（首题立即提交）。
+    // 实测两者是同一条链路的两个微调点：
+    //   · 不开 AUTO_ANSWER → 压根不交卷；
+    //   · 开了但不开 QUICK_SUBMIT → 进页后硬等 firstDelay 才交。
+    // 而 H5AutoAnswer 本身已经是「一次交全包」，首题等待只是它内部的一个延迟参数。
+    // 拆成两个开关会让人误以为要同时开两个 —— 少开一个就表现为「不工作」。
+    //
+    // 新语义：一个 [AUTO_ANSWER] 控制全部；`QUICK_SUBMIT` 降级为它的内部默认
+    // （开着=首题不等待，关着=走 firstDelay）。旧键继续兼容读取。
+    const val AUTO_ANSWER_UNIFIED = "simianv2_auto_answer"   // 就是原 AUTO_ANSWER，复用同一键避免迁移
+
+    /**
+     * 自动答题：进 PK 答题页后由页面内判题链自动交卷（含首题立即提交）。
+     *
+     * 兼容：`simianv2_auto_answer` / `simianv2_quick_submit` 任一为 true 即开启，
+     * 且「自定义答案 / 自定义标题 / 自定义题数」也会强制开启（那三项必须有
+     * 自动交卷才能落地，否则设了也不生效）。
+     */
+    val autoAnswerUnified: Boolean
+        get() = autoAnswer || quickSubmit || linkedCustomAnswer
+
+    /** 首题是否跳过固定等待（跟随「自动答题」：开启时不额外等）。 */
+    val skipFirstDelay: Boolean
+        get() = quickSubmit || !autoAnswer
+
     /** Custom answer, custom title, and custom question-count modes require recognition replacement and stroke submission together. */
     val linkedCustomAnswer get() = Simian.modifyAnswer || Simian.customTitleEnabled || Simian.customQuestionCount > 0
-    val effectiveQuickAnswer get() = quickAnswer || linkedCustomAnswer
-    val effectiveAutoStroke get() = autoAnswer || linkedCustomAnswer
+
+    @Deprecated("合并进 autoAnswerUnified", ReplaceWith("autoAnswerUnified"))
+    val effectiveQuickAnswer get() = autoAnswerUnified
+
+    @Deprecated("合并进 autoAnswerUnified", ReplaceWith("autoAnswerUnified"))
+    val effectiveAutoStroke get() = autoAnswerUnified
 }
 /**
  * AutoPK 原生链路（PkNativeSession / RetrofitHook 捕获）开关。默认开。

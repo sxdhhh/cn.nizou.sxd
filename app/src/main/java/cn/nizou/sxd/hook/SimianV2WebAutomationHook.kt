@@ -117,23 +117,36 @@ class SimianV2WebAutomationHook(self: XposedInterface, classLoader: ClassLoader)
                 //   判对只看 `answers.includes(...)`；而 pathPoints 取自 `G.value`（不是识别结果）。
                 //   所以要「交对 + 交上笔迹」，就把正确答案与自造笔迹一起交给 onRecognize，
                 //   原生识别整段跳过。见 util/H5AutoAnswer.kt。
-                if (SimianV2AutomationPrefs.effectiveAutoStroke) {
-                    logI("SimianV2 route: 启动 H5 提交链（answer=${Simian.answers}）")
-                    SimianV2PkAutomation.scheduleStroke(webView, SimianV2AutomationPrefs.autoAnswerDelay)
+                // 2026-12-11 合并：一个「自动答题」开关控制全部（含首题立即提交）。
+                // 旧 effectiveAutoStroke 已 Deprecated，这里直接用合并后的属性。
+                if (SimianV2AutomationPrefs.autoAnswerUnified) {
+                    // 首题是否跳过固定等待：由 skipFirstDelay 决定（原先的 QUICK_SUBMIT）
+                    val firstDelay = if (SimianV2AutomationPrefs.skipFirstDelay) 0L
+                                     else SimianV2AutomationPrefs.autoAnswerDelay
+                    logI("SimianV2 route: 启动 H5 自动答题（answer=${Simian.answers}, firstDelay=$firstDelay）")
+                    SimianV2PkAutomation.scheduleStroke(webView, firstDelay)
                 } else {
-                    logI("SimianV2 route: 自动提交已关闭（autoAnswer=${SimianV2AutomationPrefs.autoAnswer}, linked=${SimianV2AutomationPrefs.linkedCustomAnswer}）")
+                    logI("SimianV2 route: 自动答题已关闭（autoAnswer=${SimianV2AutomationPrefs.autoAnswer}, quickSubmit=${SimianV2AutomationPrefs.quickSubmit}, linked=${SimianV2AutomationPrefs.linkedCustomAnswer}）")
                 }
             }
 
+            // 2026-12-11 合并：结果页三个动作（开心收下 / 继续 / 继续PK）
+            // 合并为一个「自动下一局」—— 它们在同一个结果页上**按顺序**出现，
+            // 少开一个就卡在半路，拆三个开关没有自由度只有理解成本。
             PageUrl.isHonorRoll(url) -> {
                 logI("SimianV2 route: honor-roll page -> $normalized")
-                if (SimianV2AutomationPrefs.autoHappyAccept) SimianV2PkAutomation.clickHappyAccept(webView)
-                if (SimianV2AutomationPrefs.autoContinue) SimianV2PkAutomation.clickContinue(webView)
+                if (SimianV2AutomationPrefs.autoNextMatch) {
+                    // 奖励页先「开心收下」，再「继续」—— 顺序不能反（不领奖出不来继续按钮）
+                    SimianV2PkAutomation.clickHappyAccept(webView)
+                    SimianV2PkAutomation.clickContinue(webView, delay = 1200L)
+                }
             }
 
             PageUrl.isPkResult(url) -> {
                 logI("SimianV2 route: PK result page -> $normalized")
-                if (SimianV2AutomationPrefs.autoContinuePk) SimianV2PkAutomation.clickContinuePk(webView)
+                if (SimianV2AutomationPrefs.autoNextMatch) {
+                    SimianV2PkAutomation.clickContinuePk(webView)
+                }
             }
 
             else -> {
