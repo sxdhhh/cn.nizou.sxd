@@ -122,10 +122,17 @@ object CrashInfoCollector {
         val sb = StringBuilder()
         try {
             if (context != null) {
-                val packageInfo = context.packageManager.getPackageInfo(
-                    context.packageName,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
+                // 2026-12-11 lint 修复：PackageInfoFlags 是 API 33+，而 minSdk 是 28。
+                // 低版本走已废弃的 int flags 重载，高版本走新重载。
+                val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.getPackageInfo(
+                        context.packageName,
+                        PackageManager.PackageInfoFlags.of(0L),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(context.packageName, 0)
+                }
                 sb.append("Package Name: ").append(packageInfo.packageName).append("\n")
                 sb.append("Version Name: ").append(packageInfo.versionName).append("\n")
                 sb.append("Version Code: ").append(packageInfo.longVersionCode).append("\n")
